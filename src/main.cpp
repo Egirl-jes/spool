@@ -63,6 +63,9 @@ int run() {
     if (!w) { showError("Spool needs OpenGL 3. Updating your graphics driver usually fixes this."); glfwTerminate(); return 1; }
     glfwMakeContextCurrent(w);
     glfwSwapInterval(1);
+#ifdef _WIN32
+    SetPropW(glfwGetWin32Window(w), L"SpoolWindow", (HANDLE)1);
+#endif
     glfwSetDropCallback(w, [](GLFWwindow*, int n, const char** p) { for (int i = 0; i < n; i++) dropped.push_back(p[i]); });
 
     ImGui::CreateContext();
@@ -83,7 +86,7 @@ int run() {
         bool wasBusy = false, shown = false;
         int finished = 0;
         while (!glfwWindowShouldClose(w)) {
-            bool busy = engine.busy();
+            bool busy = engine.busy() || ui.animating();
             if (!shown || busy) glfwPollEvents(); else glfwWaitEventsTimeout(0.25);
             if (glfwGetWindowAttrib(w, GLFW_ICONIFIED)) { glfwWaitEventsTimeout(0.25); }
 
@@ -127,6 +130,7 @@ int run() {
                     settings.winW = int(ww / scale);
                     settings.winH = int(wh / scale);
                 }
+                engine.save();
                 std::string text = settingsText(settings);
                 if (text != saved) { saved = text; engine.updateSettings(settings); saveSettings(settings); }
             }
@@ -158,10 +162,28 @@ int run() {
 }
 
 #ifdef _WIN32
+// Two copies would fight over the same list, so a second start brings the first window forward.
+static HANDLE onlyOne() {
+    HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\SpoolIsRunning");
+    DWORD r = m ? WaitForSingleObject(m, 400) : WAIT_OBJECT_0;
+    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) return m ? m : INVALID_HANDLE_VALUE;
+    EnumWindows([](HWND h, LPARAM) -> BOOL {
+        if (!GetPropW(h, L"SpoolWindow")) return TRUE;
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        SetForegroundWindow(h);
+        return FALSE;
+    }, 0);
+    CloseHandle(m);
+    return nullptr;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    HANDLE only = onlyOne();
+    if (!only) return 0;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     int r = run();
     CoUninitialize();
+    if (only != INVALID_HANDLE_VALUE) { ReleaseMutex(only); CloseHandle(only); }
     if (restartWanted) startProgram(exePath());
     return r;
 }

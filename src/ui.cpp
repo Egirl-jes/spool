@@ -310,7 +310,7 @@ void Ui::freeTexture(Tex& t) { if (t.id) glDeleteTextures(1, &t.id); t = Tex{}; 
 // =================================================================== setup
 
 Ui::Ui(Settings& st, Engine& en) : s(st), e(en) { fonts = listFonts(); }
-Ui::~Ui() { for (auto& [id, t] : thumbs) freeTexture(t); freeTexture(bg); }
+Ui::~Ui() { player.unload(); for (auto& [id, c] : covers) freeTexture(c.second); for (auto& [id, t] : thumbs) freeTexture(t); freeTexture(bg); }
 
 void Ui::say(const std::string& t) { notice = t; noticeUntil = GetTime() + 5; }
 
@@ -413,6 +413,13 @@ void Ui::draw() {
         bool used = std::any_of(e.cards.begin(), e.cards.end(), [&](auto& c) { return c->id == it->first; });
         if (used) ++it; else { freeTexture(it->second); it = thumbs.erase(it); }
     }
+    for (auto it = covers.begin(); it != covers.end();) {
+        bool used = std::any_of(e.cards.begin(), e.cards.end(), [&](auto& c) { return c->id == it->first; });
+        if (used) ++it; else { freeTexture(it->second.second); it = covers.erase(it); }
+    }
+    if (shownPreview && shownPreview != e.preview) { player.unload(); shownPreview.reset(); dragging = 0; }
+    if (page != 0 && player.playing()) player.pause();
+    if (e.resumed) { say("Picked up " + std::to_string(e.resumed) + (e.resumed == 1 ? " unfinished download." : " unfinished downloads.")); e.resumed = 0; }
     if (s.spinLogo && e.busy()) spin += GetIO().DeltaTime * 1.6f; // the reel turns while something is running
     if (!GetIO().WantTextInput && IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V)) pasteLinks();
 
@@ -426,6 +433,8 @@ void Ui::draw() {
         if (page == 0) homePage();
         if (page == 1) lookPage();
         if (page == 2) settingsPage();
+        if (page == 3) historyPage();
+        if (page == 4) followPage();
     };
     const ImGuiWindowFlags still = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
     if (legacy()) {
@@ -487,7 +496,7 @@ std::string Ui::statusText() {
     return t.empty() ? "Ready" : t;
 }
 
-static const char* const kPages[] = {"Home", "Look", "Settings"};
+static const std::pair<const char*, int> kPages[] = {{"Home", 0}, {"History", 3}, {"Following", 4}, {"Look", 1}, {"Settings", 2}};
 
 void Ui::topBar() {
     float h = GetFrameHeight() + 4 * u, r = h * 0.44f;
@@ -496,11 +505,11 @@ void Ui::topBar() {
     SetCursorPos({GetCursorPosX() + r * 2 + 10 * u, GetCursorPosY() + 2 * u});
     AlignTextToFramePadding();
     heading(fit(s.appTitle, 200 * u).c_str(), 1.2f);
-    for (int i = 0; i < 3; i++) {
+    for (auto& [name, i] : kPages) {
         SameLine(0, i ? 3 * u : 16 * u);
         bool on = page == i;
         PushStyleColor(ImGuiCol_Button, on ? V(T->control) : ImVec4(0, 0, 0, 0));
-        if (Button(kPages[i])) page = i;
+        if (Button(name)) page = i;
         PopStyleColor();
         if (on) { ImVec2 a = GetItemRectMin(), b = GetItemRectMax(); GetWindowDrawList()->AddRectFilled({a.x + 7 * u, b.y - 2 * u}, {b.x - 7 * u, b.y}, C(T->accent)); }
     }
@@ -531,10 +540,10 @@ void Ui::sideMenu() {
     heading(fit(s.appTitle, 74 * u).c_str(), 1.15f);
     SetCursorPosY(r * 2 + 10 * u);
     PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0, 0.5f});
-    for (int i = 0; i < 3; i++) {
+    for (auto& [name, i] : kPages) {
         bool on = page == i;
         PushStyleColor(ImGuiCol_Button, on ? V(T->control) : ImVec4(0, 0, 0, 0));
-        if (Button(kPages[i], {-FLT_MIN, 0})) page = i;
+        if (Button(name, {-FLT_MIN, 0})) page = i;
         PopStyleColor();
         if (on) { ImVec2 a = GetItemRectMin(), b = GetItemRectMax(); GetWindowDrawList()->AddRectFilled({a.x, a.y + 5 * u}, {a.x + 2.5f * u, b.y - 5 * u}, C(T->accent)); }
     }
@@ -551,7 +560,7 @@ void Ui::sideMenu() {
 
 // ------------------------------------------------------------------- legacy
 
-enum Icon { IcList, IcPaste, IcFiles, IcLook, IcGear, IcDown };
+enum Icon { IcList, IcPaste, IcFiles, IcLook, IcGear, IcDown, IcClock, IcFollow };
 static void drawIcon(ImDrawList* d, Icon k, ImVec2 c, float r, ImU32 col) {
     float th = std::max(1.5f, r * 0.14f);
     d->AddCircle(c, r, col, 32, th);
@@ -563,6 +572,8 @@ static void drawIcon(ImDrawList* d, Icon k, ImVec2 c, float r, ImU32 col) {
     case IcFiles: line(-0.7f, -1, 0.2f, -1); line(0.2f, -1, 0.8f, -0.4f); line(0.8f, -0.4f, 0.8f, 1); line(0.8f, 1, -0.7f, 1); line(-0.7f, 1, -0.7f, -1); break;
     case IcLook: d->PathArcTo(c, r * 0.62f, -1.5707963f, 1.5707963f); d->PathFillConvex(col); break;
     case IcGear: d->AddCircle(c, r * 0.3f, col, 20, th); for (int i = 0; i < 8; i++) { float a = i * 0.7853982f; d->AddLine({c.x + std::cos(a) * r * 0.42f, c.y + std::sin(a) * r * 0.42f}, {c.x + std::cos(a) * r * 0.64f, c.y + std::sin(a) * r * 0.64f}, col, th); } break;
+    case IcClock: line(0, -1, 0, 0.1f); line(0, 0.1f, 0.75f, 0.5f); break;
+    case IcFollow: d->PathArcTo(c, q, -0.6f, 4.2f); d->PathStroke(col, 0, th); d->AddTriangleFilled({c.x + q * 0.15f, c.y - q * 0.75f}, {c.x + q * 1.35f, c.y - q * 0.9f}, {c.x + q * 1.05f, c.y + q * 0.2f}, col); break;
     case IcDown: line(0, -1, 0, 0.9f); line(-0.8f, 0.1f, 0, 0.95f); line(0.8f, 0.1f, 0, 0.95f); break;
     }
 }
@@ -594,6 +605,8 @@ void Ui::toolbar() {
     if (toolButton("Downloads", IcList, page == 0, h, u)) page = 0;
     if (toolButton("Paste link", IcPaste, false, h, u)) pasteLinks();
     if (toolButton("Add files", IcFiles, false, h, u)) chooseFiles();
+    if (toolButton("History", IcClock, page == 3, h, u)) page = 3;
+    if (toolButton("Following", IcFollow, page == 4, h, u)) page = 4;
     if (toolButton("Look", IcLook, page == 1, h, u)) page = 1;
     if (toolButton("Settings", IcGear, page == 2, h, u)) page = 2;
     if (updateReady()) {
@@ -656,7 +669,11 @@ void Ui::submitLinks(const std::string& text) {
     page = 0;
     if (s.skipLookup) {
         auto l = extractLinks(text);
-        for (auto& x : l) e.queueUrl(x, "", s.format);
+        std::string have;
+        for (auto& x : l) { // ones you already have go through the list, where the warning shows
+            if (s.warnOwned && e.owned("", x, s.format.audioOnly || soundOnlySite(x))) have += x + "\n"; else e.queueUrl(x, "", s.format);
+        }
+        if (!have.empty()) { e.addLinks(have); say("You already have one of these. It's in the list if you want it again."); }
         if (l.empty()) say("No YouTube or SoundCloud link in there."); else linkText.clear();
         return;
     }
@@ -672,7 +689,12 @@ void Ui::downloadAll() {
     std::vector<int> ids;
     for (auto& c : e.cards) if (c->state == LinkCard::Ready) ids.push_back(c->id);
     std::reverse(ids.begin(), ids.end()); // oldest first
-    for (int id : ids) e.queueCard(id, s.format);
+    int had = 0;
+    for (int id : ids) {
+        for (auto& c : e.cards) if (c->id == id && s.warnOwned && !c->isList && !c->local && e.owned(c->key, c->url, c->fit(s.format).audioOnly)) { had++; id = 0; break; }
+        if (id) e.queueCard(id, s.format);
+    }
+    if (had) say("Left out " + std::to_string(had) + (had == 1 ? " track" : " tracks") + " you already have.");
     page = 0;
 }
 
@@ -682,10 +704,23 @@ void Ui::clipboard(const std::string& text) {
 }
 
 void Ui::dropFiles(const std::vector<std::string>& paths) {
-    int n = 0;
+    std::vector<std::string> media;
     std::error_code ec;
-    for (auto& p : paths) if (fs::is_regular_file(P(p), ec)) { e.queueFile(p, s.format); n++; }
-    if (n) { page = 0; say(std::to_string(n) + (n == 1 ? " file" : " files") + " queued as " + formatName(s.format) + "."); }
+    for (auto& p : paths) {
+        if (!fs::is_regular_file(P(p), ec)) continue;
+        std::string x = lower(S(P(p).extension()));
+        if (x == ".jpg" || x == ".jpeg" || x == ".png" || x == ".bmp") { // a picture is a cover for the track being edited
+            if (editing.size() == 1) for (auto& c : e.cards) if (c->id == *editing.begin()) { c->tags.on = true; c->tags.cover = p; e.touch(); }
+            if (editing.size() != 1) say("To use a picture as a cover, press Edit on one track first.");
+            continue;
+        }
+        media.push_back(p);
+    }
+    if (media.empty()) return;
+    page = 0;
+    if (!s.skipLookup) return e.addFiles(media);
+    for (auto& p : media) e.queueFile(p, s.format);
+    say(std::to_string(media.size()) + (media.size() == 1 ? " file" : " files") + " queued as " + formatName(s.format) + ".");
 }
 
 void Ui::setupCard() {
@@ -802,7 +837,10 @@ void Ui::linkRow(LinkCard& c) {
         float r = T->roundPictures * dpi;
         if (!c.thumbFile.empty() && !thumbs.count(c.id)) thumbs[c.id] = loadTexture(c.thumbFile);
         auto t = thumbs.find(c.id);
-        if (t != thumbs.end() && t->second.id) GetWindowDrawList()->AddImageRounded((ImTextureID)(intptr_t)t->second.id, p, {p.x + z.x, p.y + z.y}, {0, 0}, {1, 1}, IM_COL32_WHITE, r);
+        if (t != thumbs.end() && t->second.id) { // fill the frame, keeping the middle of the picture
+            float k = std::max(z.x / t->second.w, z.y / t->second.h), cu = z.x / k / t->second.w / 2, cv = z.y / k / t->second.h / 2;
+            GetWindowDrawList()->AddImageRounded((ImTextureID)(intptr_t)t->second.id, p, {p.x + z.x, p.y + z.y}, {0.5f - cu, 0.5f - cv}, {0.5f + cu, 0.5f + cv}, IM_COL32_WHITE, r);
+        }
         else {
             GetWindowDrawList()->AddRectFilled(p, {p.x + z.x, p.y + z.y}, C(T->control), r);
             drawSpool(GetWindowDrawList(), {p.x + z.x / 2, p.y + z.y / 2}, z.y * 0.28f, C(mix(T->control, T->accent, 0.6f)), C(T->control), c.state == LinkCard::Looking ? spin : 0);
@@ -812,7 +850,7 @@ void Ui::linkRow(LinkCard& c) {
     }
     BeginGroup();
     float w = GetContentRegionAvail().x, x = GetFrameHeight() + GetStyle().ItemSpacing.x;
-    bool gone = false;
+    bool gone = false, get = false;
     auto title = [&](const std::string& t, const Color& col) {
         AlignTextToFramePadding();
         fitText(t, w - x, col);
@@ -852,16 +890,36 @@ void Ui::linkRow(LinkCard& c) {
             SetItemTooltip(open ? "Hide the list" : "Choose which ones to download");
             SameLine();
         }
+        const HistoryItem* had = s.warnOwned && !c.isList && !c.local ? e.owned(c.key, c.url, f.audioOnly) : nullptr;
         BeginDisabled(c.isList && !chosen);
-        if (mainButton(("Get " + formatName(f) + "###go").c_str())) e.queueCard(c.id, s.format);
+        if (had ? btn("Get again###go") : mainButton(((c.local ? "Make " : "Get ") + formatName(f) + "###go").c_str())) get = true;
         EndDisabled();
+        SameLine();
+        if (c.isList) {
+            bool mix = c.url.find("list=RD") != std::string::npos;
+            BeginDisabled(mix || c.local);
+            if (btn("Follow")) OpenPopup("follow");
+            EndDisabled();
+            if (mix) SetItemTooltip("YouTube mixes change all the time, so they can't be followed");
+            else SetItemTooltip("Download new tracks as they're added");
+            followPopup(c);
+        } else {
+            bool on = editing.count(c.id);
+            if (btn(on ? "Close edit###edit" : c.tags.on ? "Edited###edit" : "Edit###edit")) { if (on) editing.erase(c.id); else { editing.insert(c.id); if (!c.tags.on) c.tags = startingTags(c); } }
+            SetItemTooltip("Title, artist, cover and file name");
+            SameLine();
+            bool open = e.preview && e.preview->cardId == c.id;
+            if (btn(open ? "Close trim###trim" : c.cutFrom > 0 || c.cutTo > 0 ? "Trimmed###trim" : "Trim###trim")) { if (open) closeTrimmer(); else { closeTrimmer(); e.openPreview(c.id); } }
+            SetItemTooltip("Listen and choose where it starts and ends");
+        }
         std::string info = c.uploader;
         auto add = [&](const std::string& t) { if (!t.empty()) info += (info.empty() ? "" : ", ") + t; };
         if (c.duration > 0) add(fmtTime(c.duration));
-        if (f.audioOnly) add(c.audioInfo);
+        if (f.audioOnly && !c.local) add(c.audioInfo);
+        if (had) info = "You have this, from " + dateText(had->when);
         SameLine();
         AlignTextToFramePadding();
-        if (GetContentRegionAvail().x > 40 * u) fitText(info, GetContentRegionAvail().x, T->muted); else NewLine();
+        if (GetContentRegionAvail().x > 40 * u) fitText(info, GetContentRegionAvail().x, had ? T->good : T->muted); else NewLine();
     }
     EndGroup();
     if (c.state == LinkCard::Ready && c.isList && openLists.count(c.id)) {
@@ -879,7 +937,9 @@ void Ui::linkRow(LinkCard& c) {
                 PushID(i);
                 auto& y = c.entries[i];
                 std::string time = y.duration > 0 ? fmtTime(y.duration) : "";
-                check(fit(std::to_string(i + 1) + ". " + y.title, GetContentRegionAvail().x - GetFrameHeight() - 70 * u).c_str(), &y.selected);
+                bool have = s.warnOwned && e.owned(y.key, y.url, c.fit(s.format).audioOnly);
+                check(fit(std::to_string(i + 1) + ". " + y.title, GetContentRegionAvail().x - GetFrameHeight() - (have ? 130 : 70) * u).c_str(), &y.selected);
+                if (have) { SameLine(); colored("have it", T->good); }
                 if (!time.empty()) { SameLine(); toRight(CalcTextSize(time.c_str()).x); label(time.c_str()); }
                 PopID();
             }
@@ -887,8 +947,13 @@ void Ui::linkRow(LinkCard& c) {
         EndChild();
         PopStyleColor();
     }
+    if (c.state == LinkCard::Ready && !c.isList) {
+        if (editing.count(c.id)) tagEditor(c);
+        if (e.preview && e.preview->cardId == c.id) trimmer(c);
+    }
     rule();
-    if (gone) e.removeCard(c.id);
+    if (get) { if (e.preview && e.preview->cardId == c.id) closeTrimmer(); editing.erase(c.id); e.queueCard(c.id, s.format); }
+    if (gone) { editing.erase(c.id); e.removeCard(c.id); }
     PopID();
 }
 
@@ -1110,6 +1175,365 @@ void Ui::formatPanel() {
     gLabel = 4.9f;
 }
 
+// ================================================================ tag editor
+
+static std::string stemOf(const std::string& p) { return S(P(p).stem()); }
+
+TagEdit Ui::startingTags(const LinkCard& c) {
+    TagEdit t;
+    std::string raw = !c.trackTitle.empty() ? c.trackTitle : c.local ? stemOf(c.url) : c.title, who = !c.trackArtist.empty() ? c.trackArtist : c.uploader;
+    t.title = raw; t.artist = who;
+    t.fileName = c.local ? stemOf(c.url) : c.title;
+    if (s.cleanTitles && c.fit(s.format).audioOnly) {
+        CleanName n = cleanName(raw, who);
+        t.title = n.title; t.artist = n.artist;
+        t.fileName = stripJunk(t.fileName);
+    }
+    t.fileName = safeFileName(t.fileName);
+    t.album = c.album; t.genre = c.genre; t.year = c.year;
+    return t;
+}
+
+void Ui::tagEditor(LinkCard& c) {
+    TagEdit& t = c.tags;
+    bool ch = false;
+    float side = 118 * u;
+    BeginGroup();
+    Tex pic;
+    auto th = thumbs.find(c.id);
+    if (!t.cover.empty()) {
+        auto& own = covers[c.id];
+        if (own.first != t.cover) { freeTexture(own.second); own = {t.cover, loadTexture(t.cover)}; if (!own.second.id) { say("That picture couldn't be opened."); t.cover.clear(); } }
+        pic = own.second;
+    } else if (th != thumbs.end()) pic = th->second;
+    ImVec2 p = GetCursorScreenPos();
+    float r = T->roundPictures * dpi;
+    GetWindowDrawList()->AddRectFilled(p, {p.x + side, p.y + side}, C(T->control), r);
+    if (pic.id) {
+        float k = std::min(side / pic.w, side / pic.h), w = pic.w * k, h = pic.h * k;
+        ImVec2 a{p.x + (side - w) / 2, p.y + (side - h) / 2};
+        GetWindowDrawList()->AddImageRounded((ImTextureID)(intptr_t)pic.id, a, {a.x + w, a.y + h}, {0, 0}, {1, 1}, IM_COL32_WHITE, r);
+    } else drawSpool(GetWindowDrawList(), {p.x + side / 2, p.y + side / 2}, side * 0.25f, C(mix(T->control, T->accent, 0.6f)), C(T->control));
+    Dummy({side, side});
+    if (btn("Change cover", {side, 0})) later.push_back([this, id = c.id] {
+        auto f = pickFiles(true);
+        std::lock_guard l(e.mutex);
+        if (!f.empty()) for (auto& x : e.cards) if (x->id == id) { x->tags.on = true; x->tags.cover = f[0]; e.touch(); }
+    });
+    if (!t.cover.empty() && btn("Original", {side, 0})) { t.cover.clear(); ch = true; }
+    EndGroup();
+    SameLine();
+    BeginGroup();
+    auto field = [&](const char* name, std::string& v) { PushID(name); row(name, [&] { full(); ch |= InputText("##v", &v); }); PopID(); };
+    field("Title", t.title);
+    field("Artist", t.artist);
+    field("Album", t.album);
+    field("Genre", t.genre);
+    row("Year", [&] { SetNextItemWidth(70 * u); ch |= InputText("##year", &t.year); });
+    field("File name", t.fileName);
+    if (btn("Clean up")) { CleanName n = cleanName(t.title, t.artist); t.title = n.title; t.artist = n.artist; t.fileName = stripJunk(t.fileName); ch = true; }
+    SetItemTooltip("Drops things like (Official Video) and splits \"Artist - Song\"");
+    sameLineFor("Swap artist and title");
+    if (btn("Swap artist and title")) { std::swap(t.title, t.artist); ch = true; }
+    sameLineFor("Name file from tags");
+    if (btn("Name file from tags")) { t.fileName = safeFileName(t.artist.empty() ? t.title : t.artist + " - " + t.title); ch = true; }
+    sameLineFor("Undo all");
+    if (btn("Undo all")) { t = startingTags(c); e.touch(); ch = false; }
+    std::string ext = c.fit(s.format).ext();
+    if (!t.cover.empty() && (ext == "wav" || ext == "webm" || ext == "mov" || ext == "avi")) colored("This format can't hold a cover. The tags still go in.", T->bad);
+    EndGroup();
+    if (ch) { t.on = true; e.touch(); }
+}
+
+// =================================================================== trimmer
+
+static std::string cutTime(double t) {
+    char b[32];
+    int m = (int)(t / 60);
+    if (m >= 60) snprintf(b, sizeof b, "%d:%02d:%05.2f", m / 60, m % 60, t - m * 60);
+    else snprintf(b, sizeof b, "%d:%05.2f", m, t - m * 60);
+    return b;
+}
+
+void Ui::closeTrimmer() { player.unload(); shownPreview.reset(); dragging = 0; e.closePreview(); }
+
+void Ui::trimmer(LinkCard& c) {
+    auto pv = e.preview;
+    if (pv->state == Preview::Loading) {
+        AlignTextToFramePadding();
+        muted("Loading the sound so you can listen");
+        progressBar(-1, 12 * u, legacy() ? T->good : T->accent);
+        return;
+    }
+    if (pv->state == Preview::Failed) return colored(pv->error.c_str(), T->bad);
+    const Pcm& pcm = *pv->pcm;
+    const double len = pcm.seconds(), least = std::min(0.2, len);
+    double a = std::min(c.cutFrom, std::max(0.0, len - least)), b = c.cutTo > 0 ? std::min(c.cutTo, len) : len;
+    bool set = false;
+    if (shownPreview != pv) {
+        shownPreview = pv;
+        viewA = 0; viewB = len; dragging = 0;
+        fromText = cutTime(a); toText = cutTime(b);
+        if (!player.load(pv->pcm)) say("No sound device was found, so you can't listen, but you can still drag the handles.");
+        player.seek(a);
+    }
+    auto toggle = [&] {
+        if (player.playing()) return player.pause();
+        double p = player.position();
+        if (p < a - 0.01 || p >= b - 0.03) p = a;
+        player.play(p, b);
+    };
+
+    // Waveform
+    ImGuiIO& io = GetIO();
+    ImDrawList* d = GetWindowDrawList();
+    ImVec2 p = GetCursorScreenPos();
+    float w = std::max(50.f, std::floor(GetContentRegionAvail().x)), h = 78 * u, grip = 9 * u;
+    InvisibleButton("wave", {w, h});
+    bool hover = IsItemHovered();
+    if (hover) SetItemKeyOwner(ImGuiKey_MouseWheelY); // zoom instead of scrolling the list
+    auto xOf = [&](double t) { return p.x + float((t - viewA) / (viewB - viewA)) * w; };
+    auto tOf = [&](float x) { return viewA + (viewB - viewA) * std::clamp((x - p.x) / w, 0.f, 1.f); };
+    if (hover && io.MouseWheel != 0) {
+        double m = tOf(io.MousePos.x), span = std::clamp((viewB - viewA) * std::pow(0.8, io.MouseWheel), std::min(2.0, len), len);
+        double f = (m - viewA) / (viewB - viewA);
+        viewA = std::clamp(m - span * f, 0.0, len - span);
+        viewB = viewA + span;
+    }
+    float da = std::fabs(io.MousePos.x - xOf(a)), db = std::fabs(io.MousePos.x - xOf(b));
+    bool nearA = da <= grip && da <= db, nearB = db <= grip && !nearA;
+    if (IsItemActivated()) dragging = nearA ? 1 : nearB ? 2 : 3;
+    if (IsItemActive()) {
+        double t = tOf(io.MousePos.x);
+        if (dragging == 1) { a = std::clamp(t, 0.0, b - least); set = true; }
+        if (dragging == 2) { b = std::clamp(t, a + least, len); set = true; }
+        if (dragging == 3) { bool was = player.playing(); player.pause(); player.seek(t); if (was) player.play(t, t < b ? b : len); }
+    }
+    if (IsItemDeactivated()) { // hear the result right after moving a handle
+        if (dragging == 1) player.play(a, b);
+        if (dragging == 2) player.play(std::max(a, b - 2.5), b);
+        dragging = 0;
+    }
+    if ((hover && (nearA || nearB)) || dragging == 1 || dragging == 2) SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    double now = player.position();
+    if (player.playing() && dragging == 0 && (now > viewB || now < viewA)) { double span = viewB - viewA; viewA = std::clamp(now - span * 0.1, 0.0, len - span); viewB = viewA + span; }
+
+    d->AddRectFilled(p, {p.x + w, p.y + h}, C(mix(T->panel, T->bg, 0.6f)), T->roundControls);
+    d->PushClipRect(p, {p.x + w, p.y + h}, true);
+    float step = std::max(2.f, std::round(3 * dpi)), mid = p.y + h / 2;
+    double per = (viewB - viewA) / w;
+    d->AddRectFilled({xOf(a), p.y}, {xOf(b), p.y + h}, C(T->accent, 0.13f));
+    for (float x = 0; x < w; x += step) {
+        double t = viewA + x * per;
+        float v = std::max(1.f, std::pow(pcm.peak(t, t + step * per), 0.8f) * (h * 0.46f));
+        d->AddRectFilled({p.x + x, mid - v}, {p.x + x + step - 1, mid + v}, C(t >= a && t <= b ? T->accent : mix(T->muted, T->bg, 0.5f)));
+    }
+    for (int i = 0; i < 2; i++) {
+        float x = std::round(std::clamp(xOf(i ? b : a), p.x, p.x + w)), tw = 7 * u, s1 = i ? -1.f : 1.f;
+        if (xOf(i ? b : a) < p.x - 1 || xOf(i ? b : a) > p.x + w + 1) continue;
+        d->AddRectFilled({x - (i ? 2 * u : 0), p.y}, {x + (i ? 0 : 2 * u), p.y + h}, C(T->text));
+        d->AddRectFilled({std::min(x, x + s1 * tw), mid - 13 * u}, {std::max(x, x + s1 * tw), mid + 13 * u}, C(T->text), 2 * u); // something to grab
+    }
+    float px = std::round(xOf(now));
+    d->AddRectFilled({px - 0.5f * u, p.y}, {px + 1 * u, p.y + h}, C(T->good));
+    d->PopClipRect();
+
+    // Overview, only needed when zoomed in
+    if (viewB - viewA < len - 0.01) {
+        ImVec2 q = GetCursorScreenPos();
+        float oh = 9 * u;
+        InvisibleButton("overview", {w, oh});
+        if (IsItemActive()) { double span = viewB - viewA; viewA = std::clamp((io.MousePos.x - q.x) / w * len - span / 2, 0.0, len - span); viewB = viewA + span; }
+        d->AddRectFilled(q, {q.x + w, q.y + oh}, C(T->control), oh / 2);
+        d->AddRectFilled({q.x + float(viewA / len) * w, q.y}, {q.x + std::max(float(viewB / len) * w, float(viewA / len) * w + oh), q.y + oh}, C(T->muted), std::min(oh / 2, T->roundBars));
+    }
+
+    // Controls
+    if (mainButton(player.playing() ? "Pause###play" : "Play###play", {btnW("Pause"), 0}) || (!io.WantTextInput && IsKeyPressed(ImGuiKey_Space, false) && !IsAnyItemFocused())) toggle();
+    SameLine();
+    if (btn("Hear start")) player.play(a, std::min(b, a + 3));
+    SameLine();
+    if (btn("Hear end")) player.play(std::max(a, b - 3), b);
+    sameLineFor("Start here");
+    if (btn("Start here")) { a = std::clamp(now, 0.0, b - least); set = true; }
+    SetItemTooltip("Start at the green line");
+    sameLineFor("End here");
+    if (btn("End here")) { b = std::clamp(now, a + least, len); set = true; }
+    SetItemTooltip("End at the green line");
+    sameLineFor("Reset trim");
+    if (btn("Reset trim")) { a = 0; b = len; viewA = 0; viewB = len; set = true; }
+    AlignTextToFramePadding();
+    label("From");
+    SameLine();
+    auto timeField = [&](const char* id, std::string& text, double& v, double lo, double hi) {
+        SetNextItemWidth(82 * u);
+        InputText(id, &text);
+        if (IsItemDeactivatedAfterEdit()) { double t; if (parseTime(text, t)) { v = std::clamp(t, lo, hi); set = true; } else text = cutTime(v); }
+        return IsItemActive();
+    };
+    bool ta = timeField("##from", fromText, a, 0, b - least);
+    SameLine();
+    label("to");
+    SameLine();
+    bool tb = timeField("##to", toText, b, a + least, len);
+    SameLine();
+    fitText("Keeps " + fmtTime(b - a) + " of " + fmtTime(len) + ". Scroll on the sound to zoom.", GetContentRegionAvail().x, T->muted);
+    if (set) {
+        c.cutFrom = a > 0.02 ? a : 0;
+        c.cutTo = b < len - 0.02 ? b : 0;
+        if (!ta) fromText = cutTime(a);
+        if (!tb) toText = cutTime(b);
+        e.touch();
+    }
+    if (!c.fit(s.format).audioOnly) muted("Cutting a video exactly means converting it, so it takes longer.");
+}
+
+// ================================================================= following
+
+static std::string everyText(int h) { return h == 1 ? "hour" : h == 24 ? "day" : std::to_string(h) + " hours"; }
+
+void Ui::followPopup(LinkCard& c) {
+    SetNextWindowSizeConstraints({320 * u, 0}, {380 * u, FLT_MAX});
+    if (!BeginPopup("follow")) return;
+    heading("Follow this playlist");
+    muted(("While Spool is open, it looks for new tracks every " + everyText(s.followHours) + " and downloads them as " + formatName(c.fit(s.format)) + ".").c_str());
+    if (radio("Only tracks added from now on", !followAll)) followAll = false;
+    if (radio("Also get everything that's in it now", followAll)) followAll = true;
+    check("Put them in their own folder", &followFolder);
+    if (mainButton("Start following")) {
+        e.follow(c.id, s.format, followAll, followFolder);
+        say("Following. You can see it on the Following page.");
+        CloseCurrentPopup();
+    }
+    EndPopup();
+}
+
+void Ui::followPage() {
+    clearChild();
+    BeginChild("followscroll");
+    PopStyleColor();
+    AlignTextToFramePadding();
+    label("Look for new tracks every");
+    SameLine();
+    BeginGroup();
+    pills("fh", s.followHours, {{"Hour", 1}, {"3 hours", 3}, {"6 hours", 6}, {"12 hours", 12}, {"Day", 24}});
+    EndGroup();
+    if (!e.follows.empty()) {
+        sameLineFor("Check all now");
+        if (btn("Check all now")) e.checkFollow("");
+    }
+    if (legacy()) PushStyleColor(ImGuiCol_ChildBg, V(T->field, bg.id ? 0.92f : 1.f));
+    BeginChild("follows", {0, 0}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    if (legacy()) PopStyleColor();
+    if (e.follows.empty()) {
+        heading("Nothing followed yet");
+        muted("Paste a YouTube or SoundCloud playlist on the first page and press Follow. Spool then downloads new tracks as they're added, as long as it's open.");
+    }
+    auto list = e.follows;
+    for (auto& f : list) {
+        PushID(f->uid.c_str());
+        float gap = GetStyle().ItemSpacing.x, w = GetContentRegionAvail().x;
+        const char* pause = f->paused ? "Resume" : "Pause";
+        float bw = btnW("Check now") + btnW(pause) + btnW("Folder") + GetFrameHeight() + gap * 3;
+        AlignTextToFramePadding();
+        fitText(f->title, w - bw - gap, T->text);
+        SameLine();
+        toRight(bw);
+        BeginDisabled(f->checking || f->paused);
+        if (btn("Check now")) e.checkFollow(f->uid);
+        EndDisabled();
+        SameLine();
+        if (btn(pause)) { f->paused = !f->paused; e.touch(); }
+        SameLine();
+        if (btn("Folder")) {
+            fs::path dir = P(f->format.audioOnly ? s.audioDir : s.videoDir);
+            if (!f->subdir.empty()) dir /= P(f->subdir);
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            openInShell(dir);
+        }
+        SameLine();
+        bool gone = closeButton("Stop following. Your files stay.");
+        std::string t = formatName(f->format) + ", " + std::to_string(f->total) + (f->total == 1 ? " track" : " tracks") + ", " + std::to_string(f->fetched) + " downloaded by Spool, ";
+        t += f->checking ? "checking now" : f->paused ? "paused" : f->lastCheck ? "checked " + agoText(f->lastCheck) : "checking soon";
+        if (!f->error.empty()) colored(("The last check didn't work: " + f->error).c_str(), T->bad);
+        else fitText(t, w, T->muted);
+        Format now = s.format;
+        if (soundOnlySite(f->url)) now.audioOnly = true;
+        if (formatName(now) != formatName(f->format)) { if (SmallButton(("Switch to " + formatName(now)).c_str())) { f->format = now; e.touch(); } }
+        rule();
+        if (gone) e.removeFollow(f->uid);
+        PopID();
+    }
+    EndChild();
+    EndChild();
+}
+
+// =================================================================== history
+
+void Ui::historyPage() {
+    float cw = btnW("Clear history") + GetStyle().ItemSpacing.x;
+    SetNextItemWidth(-cw);
+    InputTextWithHint("##hf", "Search what you've downloaded", &historyFilter);
+    SameLine();
+    BeginDisabled(e.history.empty());
+    if (btn("Clear history")) OpenPopup("clear");
+    EndDisabled();
+    if (BeginPopup("clear")) {
+        TextUnformatted("Forget everything you've downloaded? Your files stay.");
+        if (mainButton("Clear it")) { e.clearHistory(); CloseCurrentPopup(); }
+        SameLine();
+        if (btn("Keep it")) CloseCurrentPopup();
+        EndPopup();
+    }
+    if (historySeen != e.history.size() || shownFilter != historyFilter) {
+        historySeen = e.history.size();
+        shownFilter = historyFilter;
+        historyRows.clear();
+        std::string q = lower(trim(historyFilter));
+        for (size_t i = e.history.size(); i-- > 0;) if (q.empty() || lower(e.history[i].title).find(q) != std::string::npos || lower(e.history[i].url).find(q) != std::string::npos) historyRows.push_back(i);
+    }
+    if (legacy()) PushStyleColor(ImGuiCol_ChildBg, V(T->field, bg.id ? 0.92f : 1.f));
+    BeginChild("history", {0, 0}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    if (legacy()) PopStyleColor();
+    if (e.history.empty()) { heading("No history yet"); muted("Everything you download from now on shows up here, and Spool tells you when you paste something you already have."); }
+    else if (historyRows.empty()) muted("Nothing matches that.");
+    size_t remove = (size_t)-1;
+    float line = GetFrameHeight() + 1 + GetStyle().ItemSpacing.y * 2, gap = GetStyle().ItemSpacing.x;
+    ImGuiListClipper clip;
+    clip.Begin((int)historyRows.size(), line);
+    while (clip.Step())
+        for (int k = clip.DisplayStart; k < clip.DisplayEnd; k++) {
+            const HistoryItem h = e.history[historyRows[k]];
+            PushID((int)historyRows[k]);
+            bool there = e.fileThere(h.result);
+            const char* act = there ? "Play" : "Get again";
+            float w = GetContentRegionAvail().x, bw = btnW("Get again") + btnW("Folder") + GetFrameHeight() + gap * 2, info = 150 * u;
+            AlignTextToFramePadding();
+            fitText(h.title, w - bw - info - gap * 2, there ? T->text : T->muted);
+            SameLine();
+            toRight(bw + info + gap);
+            fitText(lower(h.format) + ", " + (there ? dateText(h.when) : "file moved"), info, T->muted);
+            SameLine();
+            toRight(bw);
+            if (btn(act, {btnW("Get again"), 0})) {
+                if (there) openInShell(P(h.result));
+                else if (h.local) say("That was a file from your computer. Drop it on Spool again.");
+                else { page = 0; e.addLinks(h.url); }
+            }
+            SameLine();
+            BeginDisabled(!there);
+            if (btn("Folder")) revealInShell(P(h.result));
+            EndDisabled();
+            SameLine();
+            if (closeButton("Forget this one. The file stays.")) remove = historyRows[k];
+            rule();
+            PopID();
+        }
+    EndChild();
+    if (remove != (size_t)-1) { e.removeHistory(remove); historySeen = (size_t)-1; }
+}
+
 // ===================================================================== look
 
 void Ui::applyTheme(const Theme& x) {
@@ -1319,9 +1743,12 @@ void Ui::settingsPage() {
     PopStyleColor();
     beginBox("Behavior");
     check("Start as soon as something is queued", &s.startNow);
-    check("Queue links without checking them first", &s.skipLookup);
+    check("Queue links and files without checking first", &s.skipLookup);
     check("Add links when I copy them", &s.watchClipboard);
     check("Play a sound when everything is done", &s.soundWhenDone);
+    check("Clean up music titles", &s.cleanTitles);
+    SetItemTooltip("Drops things like (Official Video) and splits \"Artist - Song\" into artist and title");
+    check("Tell me about tracks I already have", &s.warnOwned);
     endBox();
     beginBox("Updates");
     row("Spool", [&] { AlignTextToFramePadding(); TextUnformatted(("Version " + std::string(kAppVersion)).c_str()); });

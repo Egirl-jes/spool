@@ -15,7 +15,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Format, name, audioOnly, contain
     subtitles, autoSubtitles, saveSubtitles, subLangs, fileName, extraYtdlp, extraFfmpeg)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, version, format, presets, theme, otherTheme, themes, appTitle, menuPosition, showThumbs,
     compactQueue, spinLogo, formatOnLeft, audioDir, videoDir, parallelJobs, fragments, speedLimit, proxy, ifExists, startNow, skipLookup,
-    watchClipboard, soundWhenDone, updateApp, updateTools, winW, winH)
+    watchClipboard, soundWhenDone, cleanTitles, warnOwned, followHours, updateApp, updateTools, winW, winH)
 
 static Color hex(unsigned v) { return {(v >> 16 & 255) / 255.f, (v >> 8 & 255) / 255.f, (v & 255) / 255.f}; }
 
@@ -154,7 +154,7 @@ Settings loadSettings() {
     if (s.otherTheme.style == s.theme.style)
         for (auto& t : builtInThemes()) if (t.style != s.theme.style) { s.otherTheme = t; break; }
     for (auto& t : s.themes) sanitize(t);
-    clampTo(s.parallelJobs, 1, 8); clampTo(s.fragments, 1, 16); clampTo(s.ifExists, 0, 2); clampTo(s.menuPosition, 0, 2);
+    clampTo(s.parallelJobs, 1, 8); clampTo(s.fragments, 1, 16); clampTo(s.ifExists, 0, 2); clampTo(s.followHours, 1, 168); clampTo(s.menuPosition, 0, 2);
     clampTo(s.winW, 680, 8000); clampTo(s.winH, 430, 8000);
     if (s.audioDir.empty()) s.audioDir = S(defaultMusicDir());
     if (s.videoDir.empty()) s.videoDir = S(defaultVideoDir());
@@ -162,6 +162,8 @@ Settings loadSettings() {
     return s;
 }
 
+json formatToJson(const Format& f) { return f; }
+Format formatFromJson(const json& j) { return j.get<Format>(); }
 bool sameFormat(const Format& a, const Format& b) { return json(a) == json(b); }
 
 std::string settingsText(const Settings& s) { return json(s).dump(2, ' ', false, json::error_handler_t::replace); }

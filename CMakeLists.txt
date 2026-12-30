@@ -22,7 +22,7 @@ add_subdirectory(third_party/glfw)
 find_package(OpenGL REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(core STATIC src/util.cpp src/settings.cpp src/engine.cpp third_party/single/miniz.c)
+add_library(core STATIC src/util.cpp src/settings.cpp src/library.cpp src/player.cpp src/engine.cpp third_party/single/miniz.c)
 target_include_directories(core PUBLIC third_party/single)
 target_link_libraries(core PUBLIC Threads::Threads)
 target_compile_definitions(core PRIVATE SPOOL_VERSION="${SPOOL_VERSION}" SPOOL_UPDATE_BASE="${SPOOL_UPDATE_BASE}")

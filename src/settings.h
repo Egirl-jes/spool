@@ -99,6 +99,9 @@ struct Settings {
     bool skipLookup = false;
     bool watchClipboard = false;
     bool soundWhenDone = true;
+    bool cleanTitles = true;            // sound downloads: drop "(Official Video)", split "Artist - Song"
+    bool warnOwned = true;              // point out tracks that are already in the history
+    int followHours = 6;
     bool updateApp = true, updateTools = true;
     int winW = 960, winH = 600;
 };
@@ -109,6 +112,8 @@ std::vector<Format> builtInPresets();
 Settings loadSettings();
 std::string settingsText(const Settings& s);
 bool saveSettings(const Settings& s);
+nlohmann::json formatToJson(const Format& f);
+Format formatFromJson(const nlohmann::json& j);
 bool sameFormat(const Format& a, const Format& b);
 void sanitize(Format& f);
 void sanitize(Theme& t);

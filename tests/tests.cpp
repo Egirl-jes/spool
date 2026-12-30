@@ -65,6 +65,42 @@ static void updates() {
     CHECK(parseUpdateFile("1.2.34 " + sha + "\r\n", v, h) && v == "1.2.34" && h == sha);
     CHECK(!parseUpdateFile("", v, h) && !parseUpdateFile("<html> not found", v, h) && !parseUpdateFile("1.2.3 abc", v, h));
 }
+static void names() {
+    auto is = [](const char* raw, const char* up, const char* artist, const char* title) {
+        CleanName c = cleanName(raw, up);
+        if (c.artist == artist && c.title == title) return true;
+        printf("  got '%s' / '%s' from '%s'\n", c.artist.c_str(), c.title.c_str(), raw);
+        return false;
+    };
+    CHECK(is("Mono Kid - Rooftop (Official Video)", "MonoKidVEVO", "Mono Kid", "Rooftop"));
+    CHECK(is("Rooftop [Official Music Video] [4K]", "Mono Kid - Topic", "Mono Kid", "Rooftop"));
+    CHECK(is("Mono Kid – Rooftop (feat. Ana) (Lyrics)", "x", "Mono Kid", "Rooftop (feat. Ana)"));
+    CHECK(is("Rooftop (Night Remix) [FREE DOWNLOAD]", "DJ Z", "DJ Z", "Rooftop (Night Remix)"));
+    CHECK(is("Rooftop (Live at Red Rocks)", "Mono Kid", "Mono Kid", "Rooftop (Live at Red Rocks)"));
+    CHECK(is("Mono Kid - Rooftop | Official Audio", "x", "Mono Kid", "Rooftop"));
+    CHECK(is("A-Side", "B", "B", "A-Side") && is("(Official Video)", "B", "B", "(Official Video)") && is("", "", "", ""));
+    CHECK(is("夜の歌【Official Video】", "歌手", "歌手", "夜の歌"));
+    CHECK(safeFileName("AC/DC: Live?.") == "AC⧸DC： Live？" && safeFileName("con") == "_con" && safeFileName("..") == "" && safeFileName("a\nb") == "ab");
+    CHECK(linkKey("https://youtu.be/AbC?t=5") == "yt:AbC" && linkKey("https://www.youtube.com/watch?list=x&v=AbC&t=1") == "yt:AbC" && linkKey("https://youtube.com/shorts/AbC") == "yt:AbC");
+    CHECK(linkKey("https://m.soundcloud.com/A/b/?utm=1") == linkKey("https://soundcloud.com/a/B") && linkKey("https://www.youtube.com/playlist?list=PL1") != linkKey("https://www.youtube.com/playlist?list=PL2"));
+    CHECK(pictureBlock("abc", "image/png", 1, 1).size() % 4 == 0 && metadataFile({{"title", "a=b;c"}}) == ";FFMETADATA1\ntitle=a\\=b\\;c\n");
+}
+static void library() {
+    Session s;
+    SavedJob j; j.uid = "00ff"; j.source = "https://youtu.be/a"; j.format.bitrate = 192; j.tags.on = true; j.tags.title = "Zoë";
+    SavedJob evil = j; evil.uid = "../../x";
+    Follow f; f.uid = "1"; f.url = "u"; f.seen = {"yt:a", "yt:b"};
+    s.jobs = {j, evil}; s.follows = {f}; s.cards = {{"https://youtu.be/c", false, 720, 1.5, 9, {}}};
+    CHECK(saveLibraryFile("session.json", sessionText(s)));
+    Session r = loadSession();
+    CHECK(r.jobs.size() == 1 && r.jobs[0].tags.title == "Zoë" && r.jobs[0].format.bitrate == 192 && r.follows[0].seen.size() == 2 && r.cards[0].cutTo == 9);
+    writeFileAtomic(dataDir() / "session.json", R"({"jobs":[{"uid":5},{"uid":"ab","source":"x"}],"cards":"no"})");
+    CHECK(loadSession().jobs.size() == 1);
+    writeFileAtomic(dataDir() / "session.json", "{oops");
+    CHECK(loadSession().jobs.empty() && fs::exists(dataDir() / "broken-session.json"));
+    std::error_code ec;
+    fs::remove(dataDir() / "session.json", ec); fs::remove(dataDir() / "history.json", ec);
+}
 static void soundOnly() {
     LinkCard c; c.url = "https://soundcloud.com/a/b"; c.state = LinkCard::Ready;
     Format f;
@@ -167,6 +203,57 @@ static void media(const std::string& url, const std::string& file) {
         if (ok) good++; else { bad++; for (auto& l : j.log) printf("      %s\n", l.c_str()); }
     }
     for (auto& d : {root / "a", root / "v"}) for (auto& x : fs::directory_iterator(d)) CHECK(S(x.path().filename()).rfind(".spool-", 0) != 0);
+    CHECK(e.history.size() >= cases.size());
+    {   // Own tags and cover, in every kind of file
+        fs::path pic = dataDir() / "pic.png";
+        runProcess({S(e.tools.ffmpeg), "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=300x300:d=1", "-frames:v", "1", S(pic)}, nullptr);
+        std::vector<int> ids;
+        for (const char* x : {"mp3", "m4a", "opus", "ogg", "flac", "wav", "mp4", "mkv", "mov", "webm"})
+            for (int mode = 0; mode < 3; mode++) { // new tags only, new tags and cover, plus sound effects
+                Format f;
+                bool a = std::string("mp3 m4a opus ogg flac wav").find(x) != std::string::npos;
+                f.audioOnly = a; (a ? f.audioFormat : f.container) = x;
+                if (!a && std::string(x) == "webm") f.maxHeight = 240;
+                if (mode == 2) f.fadeIn = 1;
+                TagEdit t; t.on = true; t.title = "Nëw = Title; #1"; t.artist = "Me & You"; t.album = "LP"; t.genre = "Pop"; t.year = "1999";
+                t.fileName = std::string("AC/DC ") + x + std::to_string(mode);
+                if (mode) t.cover = S(pic);
+                std::lock_guard l(e.mutex);
+                e.queueUrl(url + "page.html", "x", f);
+                e.jobs.back()->tags = t;
+                ids.push_back(e.jobs.back()->id);
+            }
+        {   std::lock_guard l(e.mutex); // effects on Opus used to lose the site's cover
+            Format f; f.audioOnly = true; f.audioFormat = "opus"; f.fadeIn = 1;
+            e.queueUrl(url + "page.html", "x", f); ids.push_back(e.jobs.back()->id);
+        }
+        for (;;) { { std::lock_guard l(e.mutex); bool w = false; for (auto& j : e.jobs) w |= j->state == Job::Queued || j->state == Job::Running; if (!w) break; } std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+        for (auto& j : e.jobs) {
+            if (std::find(ids.begin(), ids.end(), j->id) == ids.end()) continue;
+            MediaInfo m = j->state == Job::Done ? probeFile(e, j->result) : MediaInfo{};
+            std::string ext = j->format.ext();
+            bool wantCover = ext != "wav" && ext != "webm" && ext != "mov";
+            bool ok = j->state == Job::Done && m.ok && (!wantCover || m.cover >= 0) && std::fabs(m.duration - 12) < 0.4;
+            if (j->tags.on) ok = ok && m.tags["title"] == j->tags.title && m.tags["artist"] == j->tags.artist && m.tags["genre"] == "Pop" && S(P(j->result).filename()).rfind("AC⧸DC " + ext, 0) == 0;
+            if (ok) good++;
+            else { bad++; printf("FAIL tags %s %s cover=%d title=%s artist=%s genre=%s dur=%.1f %s\n", ext.c_str(), j->result.c_str(), m.cover, m.tags["title"].c_str(), m.tags["artist"].c_str(), m.tags["genre"].c_str(), m.duration, j->error.c_str()); for (auto& l : j->log) printf("      %s\n", l.c_str()); }
+        }
+    }
+    {   // The trimmer's sound
+        e.addFiles({file});
+        for (int i = 0; i < 100; i++) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); std::lock_guard l(e.mutex); if (e.cards[0]->state != LinkCard::Looking) break; }
+        CHECK(e.cards[0]->state == LinkCard::Ready && e.cards[0]->qualities.size() >= 3 && std::fabs(e.cards[0]->duration - 12) < .1);
+        e.openPreview(e.cards[0]->id);
+        for (int i = 0; i < 200 && e.preview->state == Preview::Loading; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(e.preview->state == Preview::Ready && std::fabs(e.preview->pcm->seconds() - 12) < 0.2 && e.preview->pcm->peak(2, 3) > 0.05f && e.preview->pcm->peak(50, 51) == 0);
+        e.closePreview();
+        e.cards[0]->cutFrom = 3; e.cards[0]->cutTo = 7.25;
+        Format f; f.audioOnly = true;
+        e.queueCard(e.cards[0]->id, f);
+        auto j = e.jobs.back();
+        for (int i = 0; i < 400 && j->state != Job::Done && j->state != Job::Failed; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(j->state == Job::Done && std::fabs(probeFile(e, j->result).duration - 4.25) < 0.1);
+    }
     // Cancelling leaves nothing behind.
     Format f; f.reencode = "av1"; f.encodeSpeed = 2; f.quality = 1;
     e.queueFile(file, f);
@@ -174,7 +261,7 @@ static void media(const std::string& url, const std::string& file) {
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
     e.cancel(j->id);
     for (int i = 0; i < 60 && j->state != Job::Cancelled; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    CHECK(j->state == Job::Cancelled && !fs::exists(root / "v" / (".spool-" + std::to_string(j->id))));
+    CHECK(j->state == Job::Cancelled && !fs::exists(root / "v" / (".spool-" + j->uid)));
 }
 
 static void zips() {
@@ -200,12 +287,43 @@ static void zips() {
     CHECK(unzipNamed(d / "good.zip", "OK.txt", d / "x.txt") && !unzipNamed(d / "good.zip", "nope", d / "y.txt"));
 }
 
+// Closes Spool in the middle of a download and opens it again.
+static void resume(const std::string& url) {
+    Settings s = loadSettings();
+    fs::path root = dataDir() / "resume";
+    std::error_code ec;
+    fs::remove_all(root, ec); fs::remove(dataDir() / "session.json", ec); fs::remove(dataDir() / "history.json", ec);
+    s.audioDir = s.videoDir = S(root); s.speedLimit = "300K"; s.parallelJobs = 1;
+    std::string uid;
+    {
+        Engine e(s);
+        e.queueUrl(url + "clip.mp4", "clip", Format{});
+        e.queueUrl(url + "page.html", "second", Format{});
+        uid = e.jobs[0]->uid;
+        for (int i = 0; i < 600; i++) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); std::lock_guard l(e.mutex); if (e.jobs[0]->progress > 0.15f) break; }
+    }
+    CHECK(fs::exists(root / (".spool-" + uid)));
+    s.speedLimit = "";
+    Engine e(s);
+    CHECK(e.resumed == 2 && e.jobs.size() == 2 && e.jobs[0]->uid == uid);
+    for (int i = 0; i < 1200; i++) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); std::lock_guard l(e.mutex); if (e.jobs[1]->state == Job::Done || e.jobs[1]->state == Job::Failed) break; }
+    bool cont = false;
+    for (auto& l : e.jobs[0]->log) cont |= l.find("Resuming download") != std::string::npos;
+    if (!cont) for (auto& l : e.jobs[0]->log) printf("  %s\n", l.c_str());
+    CHECK(e.jobs[0]->state == Job::Done && e.jobs[1]->state == Job::Done && cont && !fs::exists(root / (".spool-" + uid)));
+    CHECK(e.owned("", url + "clip.mp4", false) && !e.owned("", url + "clip.mp4", true));
+    fs::remove(P(e.jobs[0]->result), ec);
+    e.removeHistory(1);
+    std::this_thread::sleep_for(std::chrono::seconds(7));
+    CHECK(!e.owned("", url + "clip.mp4", false));
+}
+
 int main() {
     zips();
-    links(); times(); args(); lookup(); soundOnly(); updates(); settings();
+    links(); times(); args(); lookup(); names(); library(); soundOnly(); updates(); settings();
     CHECK(splitArgs("-a \"b c\" d").size() == 3);
     const char *u = getenv("SPOOL_MEDIA_URL"), *f = getenv("SPOOL_MEDIA_FILE");
-    if (u && f) media(u, f);
+    if (u && f) { media(u, f); resume(u); }
     printf("%d passed, %d failed\n", good, bad);
     return bad != 0;
 }

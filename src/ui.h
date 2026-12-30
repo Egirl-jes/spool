@@ -19,13 +19,15 @@ public:
     void beforeFrame(float dpi);        // applies theme and font changes
     void draw();                        // one frame, engine lock held inside
     void afterFrame();                  // file dialogs and other blocking things
+    bool animating() const { return player.playing(); }
     void dropFiles(const std::vector<std::string>& paths);
     void clipboard(const std::string& text);
     bool themeChanged = true;           // main re-colours the title bar and opacity when set
     bool restart = false;               // the user asked to restart into the new version
-    int page = 0;                       // 0 home, 1 look, 2 settings
+    int page = 0;                       // 0 home, 1 look, 2 settings, 3 history, 4 following
 
 private:
+    struct Tex { unsigned id = 0; int w = 0, h = 0; };
     Settings& s;
     Engine& e;
     float dpi = 1, u = 1;               // u = one layout unit in pixels
@@ -34,13 +36,32 @@ private:
     int openLog = 0;
     std::vector<std::pair<std::string, std::string>> fonts;
     std::vector<std::function<void()>> later;
-    struct Tex { unsigned id = 0; int w = 0, h = 0; };
     std::map<int, Tex> thumbs;
     Tex bg;
 
     void say(const std::string& t);
     std::set<int> openLists;
     float spin = 0;
+
+    std::set<int> editing;              // cards with the tag editor open
+    std::map<int, std::pair<std::string, Tex>> covers; // pictures chosen in the editor
+    Player player;
+    std::shared_ptr<Preview> shownPreview;
+    double viewA = 0, viewB = 0;        // the part of the waveform on screen, in seconds
+    int dragging = 0;                   // 0 nothing, 1 start handle, 2 end handle, 3 playhead, 4 overview
+    std::string fromText, toText;
+    std::string historyFilter, shownFilter;
+    std::vector<size_t> historyRows;
+    size_t historySeen = (size_t)-1;
+    bool followAll = false, followFolder = true;
+
+    void historyPage();
+    void followPage();
+    void tagEditor(LinkCard& c);
+    void trimmer(LinkCard& c);
+    void closeTrimmer();
+    void followPopup(LinkCard& c);
+    TagEdit startingTags(const LinkCard& c);
 
     void topBar();
     void sideMenu();

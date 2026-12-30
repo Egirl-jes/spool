@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <sstream>
@@ -49,7 +50,14 @@ bool soundOnlySite(const std::string& url) {
 }
 Format LinkCard::fit(Format f) const {
     if (maxHeight >= 0) f.maxHeight = maxHeight;
-    if (soundOnlySite(url) || (state == Ready && !isList && qualities.empty())) f.audioOnly = true;
+    if (cutFrom > 0 || cutTo > 0) { // times picked by ear are meant exactly
+        char b[32];
+        f.start = f.end = "";
+        if (cutFrom > 0) { snprintf(b, sizeof b, "%.2f", cutFrom); f.start = b; }
+        if (cutTo > 0) { snprintf(b, sizeof b, "%.2f", cutTo); f.end = b; }
+        f.exactCut = true;
+    }
+    if ((!local && soundOnlySite(url)) || (state == Ready && !isList && qualities.empty())) f.audioOnly = true;
     return f;
 }
 
@@ -167,12 +175,16 @@ MediaInfo parseProbe(const std::string& text) {
     m.ok = true;
     auto str = [](const json& o, const char* k) { return o.contains(k) && o[k].is_string() ? o[k].get<std::string>() : std::string(); };
     auto num = [](const json& o, const char* k) { return o.contains(k) && o[k].is_number() ? o[k].get<int>() : 0; };
-    if (j.contains("format")) m.duration = atof(str(j["format"], "duration").c_str());
+    auto readTags = [&](const json& o) {
+        if (o.contains("tags") && o["tags"].is_object())
+            for (auto& [k, v] : o["tags"].items()) if (v.is_string()) m.tags.emplace(lower(k), v.get<std::string>());
+    };
+    if (j.contains("format")) { m.duration = atof(str(j["format"], "duration").c_str()); readTags(j["format"]); }
     for (auto& s : j["streams"]) {
         int idx = num(s, "index");
         std::string type = str(s, "codec_type"), codec = str(s, "codec_name");
         if (type == "video") {
-            if (s.contains("disposition") && num(s["disposition"], "attached_pic")) { if (m.cover < 0) m.cover = idx; continue; }
+            if (s.contains("disposition") && num(s["disposition"], "attached_pic")) { if (m.cover < 0) { m.cover = idx; m.coverCodec = codec; } continue; }
             if (m.video >= 0) continue;
             m.video = idx;
             m.videoCodec = codec;
@@ -185,6 +197,7 @@ MediaInfo parseProbe(const std::string& text) {
         } else if (type == "audio" && m.audio < 0) {
             m.audio = idx;
             m.audioCodec = codec;
+            readTags(s); // Opus and OGG keep them on the stream
             m.sampleRate = atoi(str(s, "sample_rate").c_str());
         } else if (type == "subtitle") {
             static const std::set<std::string> ok{"subrip", "ass", "ssa", "webvtt", "mov_text", "text"};
@@ -321,7 +334,7 @@ Args ffmpegArgs(const Format& f, const Tools& t, const MediaInfo& m, const std::
         if (f.container == "webm" && !enc.empty() && enc != "av1") enc = "vp9";
         if (f.container == "avi" && !enc.empty()) enc = "mpeg4"; // what old players expect from an AVI
 
-        bool coverFile = f.embedCover && !cover.empty() && in(f.container, {"mp4", "mov"});
+        bool coverFile = f.embedCover && !cover.empty() && f.container == "mp4"; // MOV has no place for one
         if (coverFile) add({"-i", cover});
         map(m.video);
         if (m.audio >= 0) map(m.audio);
@@ -381,6 +394,16 @@ void parseLookup(const json& j, LinkCard& c) {
     c.uploader = jstr(j, "uploader");
     if (c.uploader.empty()) c.uploader = jstr(j, "channel");
     c.duration = jnum(j, "duration");
+    auto idKey = [](const json& o, const char* site) {
+        std::string ie = lower(jstr(o, site)), id = jstr(o, "id");
+        if (id.empty()) return std::string();
+        return ie == "youtube" ? "yt:" + id : ie == "soundcloud" ? "scid:" + id : std::string();
+    };
+    c.key = idKey(j, "extractor_key");
+    if (c.key.empty()) c.key = linkKey(c.url);
+    c.trackTitle = jstr(j, "track"); c.trackArtist = jstr(j, "artist"); c.album = jstr(j, "album"); c.genre = jstr(j, "genre");
+    if (jnum(j, "release_year") > 0) c.year = std::to_string((int)jnum(j, "release_year"));
+    else if (jstr(j, "upload_date").size() == 8) c.year = jstr(j, "upload_date").substr(0, 4);
     c.isList = jstr(j, "_type") == "playlist" || j.contains("entries");
     if (c.isList) {
         if (j.contains("entries") && j["entries"].is_array())
@@ -398,6 +421,8 @@ void parseLookup(const json& j, LinkCard& c) {
                     x.title = x.url.substr(s + 1);
                 }
                 x.duration = jnum(e, "duration");
+                x.key = idKey(e, "ie_key");
+                if (x.key.empty()) x.key = linkKey(x.url);
                 c.entries.push_back(x);
             }
         return;
@@ -445,6 +470,34 @@ void parseLookup(const json& j, LinkCard& c) {
     }
 }
 
+Args tagArgs(const Tools& t, const MediaInfo& m, const std::string& ext, const std::string& input, const std::string& cover,
+             const std::map<std::string, std::string>& changes, const std::string& metaFile, const std::string& output) {
+    Args a{S(t.ffmpeg), "-hide_banner", "-loglevel", "warning", "-nostdin", "-y", "-i", input};
+    auto add = [&](std::initializer_list<std::string> x) { a.insert(a.end(), x); };
+    if (ext == "opus" || ext == "ogg") {
+        add({"-i", metaFile, "-map", "0:" + std::to_string(m.audio), "-c", "copy", "-map_metadata", "1", "-map_metadata:s:a:0", "1:g", output});
+        return a;
+    }
+    bool mkv = ext == "mkv", pic = !cover.empty() && !mkv;
+    if (pic) add({"-i", cover});
+    if (m.video >= 0) add({"-map", "0:" + std::to_string(m.video)});
+    add({"-map", "0:a?", "-map", "0:s?"});
+    if (m.cover >= 0 && cover.empty() && !mkv) add({"-map", "0:" + std::to_string(m.cover)});
+    if (pic) add({"-map", "1:0"});
+    add({"-c", "copy"});
+    int n = m.video >= 0 ? 1 : 0;
+    if (pic || (m.cover >= 0 && !mkv)) add({"-disposition:v:" + std::to_string(n), "attached_pic"});
+    if (mkv && !cover.empty()) {
+        bool png = cover.ends_with(".png");
+        add({"-attach", cover, "-metadata:s:t", png ? "mimetype=image/png" : "mimetype=image/jpeg", "-metadata:s:t", png ? "filename=cover.png" : "filename=cover.jpg"});
+    }
+    for (auto& [k, v] : changes) add({"-metadata", k + "=" + v});
+    if (ext == "mp3") add({"-id3v2_version", "3"});
+    if (ext == "mp4" || ext == "m4a" || ext == "mov") add({"-movflags", "+faststart"});
+    a.push_back(output);
+    return a;
+}
+
 std::string friendlyError(const std::string& raw) {
     std::string l = lower(raw);
     auto has = [&](const char* s) { return l.find(s) != std::string::npos; };
@@ -474,10 +527,33 @@ const char* const kUpdateBase = SPOOL_UPDATE_BASE;
 // =================================================================== engine
 
 Engine::Engine(const Settings& s) : cfg(s) {
+    { std::error_code ec; fs::remove_all(dataDir() / "preview", ec); }
+    history = loadHistory();
+    for (size_t i = 0; i < history.size(); i++) indexHistory(i);
+    Session old = loadSession();
+    for (auto& x : old.jobs) {
+        auto j = std::make_shared<Job>();
+        j->id = nextId++;
+        j->uid = x.uid; j->key = x.key; j->source = x.source; j->outDir = x.outDir; j->subdir = x.subdir; j->title = x.title;
+        j->error = x.error; j->result = x.result; j->local = x.local; j->format = x.format; j->tags = x.tags;
+        j->state = x.state == Job::Done ? Job::Done : x.state == Job::Failed ? Job::Failed : x.state == Job::Cancelled ? Job::Cancelled : Job::Queued;
+        resumed += j->state == Job::Queued;
+        jobs.push_back(j);
+    }
+    if (resumed && !cfg.startNow) go = false;
+    for (auto& x : old.follows) follows.push_back(std::make_shared<Follow>(x));
+    for (auto& x : old.cards) {
+        auto c = std::make_shared<LinkCard>();
+        c->id = nextId++;
+        c->url = x.url; c->local = x.local; c->maxHeight = x.maxHeight; c->cutFrom = x.cutFrom; c->cutTo = x.cutTo; c->tags = x.tags;
+        cards.push_back(c);
+        lookups.push_back(c);
+    }
     findTools();
     for (int i = 0; i < 8; i++) workers.emplace_back([this] { jobLoop(); });
     for (int i = 0; i < 3; i++) workers.emplace_back([this] { lookupLoop(); });
     workers.emplace_back([this] { updateLoop(); });
+    workers.emplace_back([this] { followLoop(); });
 }
 
 Engine::~Engine() {
@@ -487,10 +563,12 @@ Engine::~Engine() {
         stopAll = true;
         for (auto& j : jobs) j->cancel = true;
         for (auto& c : cards) c->cancel = true;
+        if (preview) preview->cancel = true;
     }
     wake.notify_all();
     for (auto& w : workers) w.join();
     while (background) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    save(true);
 }
 
 void Engine::updateSettings(const Settings& s) { Lock l(mutex); cfg = s; if (s.startNow) go = true; wake.notify_all(); }
@@ -548,6 +626,7 @@ int Engine::addLinks(const std::string& text) {
         cards.insert(cards.begin(), c);
         lookups.push_back(c);
     }
+    touch();
     wake.notify_all();
     return (int)links.size();
 }
@@ -555,6 +634,8 @@ int Engine::addLinks(const std::string& text) {
 void Engine::removeCard(int id) {
     Lock l(mutex);
     std::erase_if(cards, [&](auto& c) { if (c->id != id) return false; c->cancel = true; return true; });
+    if (preview && preview->cardId == id) closePreview();
+    touch();
 }
 
 void Engine::retryCard(int id) {
@@ -576,12 +657,14 @@ void Engine::addJob(std::shared_ptr<Job> j) {
         if (!waiting) go = false;
     }
     jobs.push_back(j);
+    touch();
     wake.notify_all();
 }
 
-void Engine::queueUrl(const std::string& url, const std::string& title, const Format& f) {
+void Engine::queueUrl(const std::string& url, const std::string& title, const Format& f, const std::string& key) {
     auto j = std::make_shared<Job>();
     j->source = url;
+    j->key = key.empty() ? linkKey(url) : key;
     j->title = title.empty() ? url : title;
     j->format = f;
     if (soundOnlySite(url)) j->format.audioOnly = true;
@@ -602,8 +685,11 @@ void Engine::queueCard(int id, const Format& base) {
     for (auto& c : cards) {
         if (c->id != id || c->state != LinkCard::Ready) continue;
         Format f = c->fit(base);
-        if (c->isList) { for (auto& e : c->entries) if (e.selected) queueUrl(e.url, e.title, f); }
-        else queueUrl(c->url, c->title, f);
+        if (c->isList) { for (auto& e : c->entries) if (e.selected) queueUrl(e.url, e.title, f, e.key); }
+        else {
+            if (c->local) queueFile(c->url, f); else queueUrl(c->url, c->title, f, c->key);
+            if (c->tags.on) { jobs.back()->tags = c->tags; if (!c->tags.fileName.empty()) jobs.back()->title = c->tags.fileName; }
+        }
         removeCard(id);
         return;
     }
@@ -613,11 +699,16 @@ std::shared_ptr<Job> Engine::findJob(int id) { for (auto& j : jobs) if (j->id ==
 
 void Engine::start() { Lock l(mutex); go = true; wake.notify_all(); }
 
+// Half-finished files live in a hidden folder next to the output until the job is done or given up.
+static fs::path workFolder(const Job& j) { return P(j.outDir) / (".spool-" + j.uid); }
+static void dropWork(const Job& j) { std::error_code ec; fs::remove_all(workFolder(j), ec); }
+
 void Engine::cancel(int id) {
     Lock l(mutex);
     if (auto j = findJob(id)) {
         j->cancel = true;
-        if (j->state == Job::Queued) j->state = Job::Cancelled;
+        if (j->state == Job::Queued) { j->state = Job::Cancelled; dropWork(*j); }
+        touch();
     }
 }
 void Engine::retry(int id) {
@@ -635,9 +726,15 @@ void Engine::removeJob(int id) {
     auto j = findJob(id);
     if (!j) return;
     if (j->state == Job::Running) { j->cancel = true; j->removeWhenStopped = true; return; }
+    dropWork(*j);
     std::erase(jobs, j);
+    touch();
 }
-void Engine::clearFinished() { Lock l(mutex); std::erase_if(jobs, [](auto& j) { return j->state != Job::Queued && j->state != Job::Running; }); }
+void Engine::clearFinished() {
+    Lock l(mutex);
+    touch();
+    for (auto& j : jobs) if (j->state == Job::Failed) dropWork(*j);
+    std::erase_if(jobs, [](auto& j) { return j->state != Job::Queued && j->state != Job::Running; }); }
 
 void Engine::lookupLoop() {
     Lock l(mutex);
@@ -658,6 +755,36 @@ void Engine::lookupLoop() {
 void Engine::lookup(std::shared_ptr<LinkCard> c) {
     Args a;
     Tools t;
+    if (c->local) {
+        { Lock l(mutex); t = tools; }
+        MediaInfo m = probe(t, c->url, &c->cancel);
+        Lock l(mutex);
+        if (c->cancel) return;
+        if (!m.ok || (m.audio < 0 && m.video < 0)) { c->state = LinkCard::Failed; c->error = "This file isn't audio or video that can be read."; return; }
+        auto tag = [&](const char* k) { return m.tags.count(k) ? m.tags[k] : std::string(); };
+        c->title = S(P(c->url).filename());
+        c->uploader = tag("artist");
+        c->trackTitle = tag("title"); c->trackArtist = tag("artist"); c->album = tag("album"); c->genre = tag("genre"); c->year = tag("date").substr(0, 4);
+        c->duration = m.duration;
+        c->key = "file:" + c->url;
+        c->audioInfo = m.audioCodec;
+        if (m.video >= 0) {
+            for (int h : {m.shortSide, 2160, 1440, 1080, 720, 480, 360})
+                if (h == m.shortSide || (h < m.shortSide && h > 0)) { Quality q; q.height = h; q.fps = (int)std::lround(m.fps); q.label = std::to_string(h) + "p"; c->qualities.push_back(q); }
+        }
+        c->state = LinkCard::Ready;
+        l.unlock();
+        if (m.cover < 0 && m.video < 0) return;
+        std::error_code ec;
+        fs::create_directories(dataDir() / "thumbs", ec);
+        fs::path file = dataDir() / "thumbs" / (std::to_string(c->id) + ".png");
+        Args ta{S(t.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y"};
+        if (m.cover < 0) for (auto x : {std::string("-ss"), num(std::min(30.0, m.duration * 0.2))}) ta.push_back(x);
+        for (auto x : {std::string("-i"), c->url, std::string("-map"), "0:" + std::to_string(m.cover >= 0 ? m.cover : m.video), std::string("-frames:v"), std::string("1"), std::string("-vf"), std::string("scale=320:320:force_original_aspect_ratio=decrease"), S(file)}) ta.push_back(x);
+        auto tr = runProcess(ta, nullptr, &c->cancel);
+        if (tr.started && tr.exitCode == 0) { l.lock(); c->thumbFile = S(file); }
+        return;
+    }
     {
         Lock l(mutex);
         t = tools;
@@ -682,6 +809,7 @@ void Engine::lookup(std::shared_ptr<LinkCard> c) {
         }
         parseLookup(j, *c);
         if (c->title.empty()) c->title = c->url;
+        if (cfg.warnOwned) for (auto& x : c->entries) if (owned(x.key, x.url, c->fit(cfg.format).audioOnly)) x.selected = false;
         c->state = LinkCard::Ready;
         thumb = jstr(j, "thumbnail");
         if (thumb.empty() && j.contains("thumbnails") && j["thumbnails"].is_array() && !j["thumbnails"].empty()) thumb = jstr(j["thumbnails"].back(), "url");
@@ -694,7 +822,7 @@ void Engine::lookup(std::shared_ptr<LinkCard> c) {
     std::string proxy;
     { Lock l(mutex); proxy = trim(cfg.proxy); }
     if (proxy.rfind("http://", 0) == 0) { ta.push_back("-http_proxy"); ta.push_back(proxy); }
-    for (auto x : {std::string("-i"), thumb, std::string("-frames:v"), std::string("1"), std::string("-vf"), std::string("scale=320:180:force_original_aspect_ratio=increase,crop=320:180"), S(file)}) ta.push_back(x);
+    for (auto x : {std::string("-i"), thumb, std::string("-frames:v"), std::string("1"), std::string("-vf"), std::string("scale=320:320:force_original_aspect_ratio=decrease"), S(file)}) ta.push_back(x);
     auto tr = runProcess(ta, nullptr, &c->cancel);
     if (tr.started && tr.exitCode == 0) { Lock l(mutex); c->thumbFile = S(file); }
 }
@@ -726,6 +854,7 @@ void Engine::jobLoop() {
         next->speed = 0;
         next->eta = -1;
         if (next->removeWhenStopped) std::erase(jobs, next);
+        touch();
         wake.notify_all();
     }
 }
@@ -745,15 +874,18 @@ void Engine::runJob(std::shared_ptr<Job> j) {
     Format f;
     { Lock l(mutex); s = cfg; t = tools; f = j->format; }
     std::error_code ec;
-    fs::path outDir = P(j->outDir), work = outDir / (".spool-" + std::to_string(j->id));
+    fs::path outDir = P(j->outDir), work = workFolder(*j);
 
     std::string lastErr;
+    bool keepWork = false; // a failed download can be continued, a failed conversion starts over
     auto log = [&](const std::string& x) { j->log.push_back(x); if (j->log.size() > 600) j->log.pop_front(); };
     auto finish = [&](Job::State st, const std::string& err) {
         std::error_code e2;
-        fs::remove_all(work, e2);
         Lock l(mutex);
+        if (quit && st != Job::Done) { j->state = Job::Queued; return; } // closing: keep what's there and go on next time
+        if (st != Job::Failed || !keepWork) fs::remove_all(work, e2);
         j->state = st;
+        if (st == Job::Done) addHistory(*j);
         j->error = err;
         if (st == Job::Done) { j->progress = 1; j->step.clear(); }
     };
@@ -766,8 +898,10 @@ void Engine::runJob(std::shared_ptr<Job> j) {
 
     fs::create_directories(outDir, ec);
     if (ec) return finish(Job::Failed, "Can't create the output folder: " + j->outDir);
-    fs::remove_all(work, ec);
-    if (!fs::create_directories(work / "in", ec) || !fs::create_directories(work / "out", ec))
+    fs::remove_all(work / "out", ec);
+    fs::create_directories(work / "in", ec);
+    fs::create_directories(work / "out", ec);
+    if (!fs::exists(work / "in", ec) || !fs::exists(work / "out", ec))
         return finish(Job::Failed, "Can't write to the output folder: " + j->outDir);
     hideFolder(work);
 
@@ -810,7 +944,7 @@ void Engine::runJob(std::shared_ptr<Job> j) {
         }, &j->cancel);
         if (j->cancel) return finish(Job::Cancelled, "");
         if (!r.started) return finish(Job::Failed, "Couldn't start the downloader: " + r.error);
-        if (r.exitCode != 0) return finish(Job::Failed, friendlyError(lastErr));
+        if (r.exitCode != 0) { keepWork = true; return finish(Job::Failed, friendlyError(lastErr)); }
 
         static const std::set<std::string> img{".jpg", ".jpeg", ".png", ".webp"}, side{".srt", ".vtt", ".ass", ".lrc", ".part", ".ytdl", ".json", ".description"};
         uintmax_t best = 0;
@@ -891,7 +1025,80 @@ void Engine::runJob(std::shared_ptr<Job> j) {
         root = work / "out";
     }
 
-    // Step 3: move everything to its final place
+    // Step 3: tags, cover and name
+    {
+        TagEdit e = j->tags;
+        std::map<std::string, std::string> change;
+        std::string ext = lower(S(media.extension())).substr(1), stem = S(media.stem());
+        bool vorbis = ext == "opus" || ext == "ogg";
+        MediaInfo m = probe(t, S(media), &j->cancel);
+        if (e.on) {
+            const std::pair<const char*, const std::string*> want[] = {{"title", &e.title}, {"artist", &e.artist}, {"album", &e.album}, {"genre", &e.genre}, {"date", &e.year}};
+            for (auto& [k, v] : want) if ((m.tags.count(k) ? m.tags[k] : "") != *v) change[k] = *v;
+            if (!safeFileName(e.fileName).empty()) stem = safeFileName(e.fileName);
+        } else if (s.cleanTitles && f.audioOnly && !j->local) {
+            if (f.embedTags && m.tags.count("title")) {
+                CleanName c = cleanName(m.tags["title"], m.tags.count("artist") ? m.tags["artist"] : "");
+                if (c.title != m.tags["title"]) change["title"] = c.title;
+                if (!c.artist.empty() && c.artist != m.tags["artist"]) change["artist"] = c.artist;
+            }
+            stem = stripJunk(stem);
+        }
+        std::string pic;
+        if (e.on && !e.cover.empty()) {
+            fs::path to = work / "own-cover.jpg";
+            auto r = runProcess({S(t.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", e.cover, "-frames:v", "1", "-vf", "scale=w='min(1500,iw)':h=-1", "-pix_fmt", "yuvj420p", "-q:v", "2", S(to)}, nullptr, &j->cancel);
+            if (r.started && r.exitCode == 0) pic = S(to);
+            else { Lock l(mutex); log("The chosen cover picture couldn't be read, so the original one stays."); }
+        }
+        if ((vorbis || ext == "mkv") && pic.empty() && f.embedCover) { // copying would drop the cover in these, so it's put back by hand
+            if (m.cover >= 0) {
+                fs::path to = work / (m.coverCodec == "png" ? "old-cover.png" : "old-cover.jpg");
+                if (!change.empty() && runProcess({S(t.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", S(media), "-map", "0:" + std::to_string(m.cover), "-c", "copy", "-f", "image2", "-update", "1", S(to)}, nullptr, &j->cancel).exitCode == 0) pic = S(to);
+            } else if (vorbis && !cover.empty()) pic = S(cover);
+        }
+        static const std::set<std::string> can{"mp3", "m4a", "flac", "opus", "ogg", "mp4", "mkv"};
+        if (!can.count(ext)) pic.clear();
+        if (j->cancel) return finish(Job::Cancelled, "");
+        if ((!change.empty() || !pic.empty()) && m.ok) {
+            { Lock l(mutex); j->step = "Writing tags"; j->eta = -1; }
+            fs::path tagged = work / ("tagged." + ext), meta = work / "tags.txt";
+            if (vorbis) {
+                auto all = m.tags;
+                for (auto& [k, v] : change) all[k] = v;
+                all.erase("metadata_block_picture"); all.erase("encoder");
+                if (!pic.empty()) {
+                    std::string img;
+                    readFile(P(pic), img);
+                    MediaInfo p = probe(t, pic, &j->cancel);
+                    all["METADATA_BLOCK_PICTURE"] = pictureBlock(img, pic.ends_with(".png") ? "image/png" : "image/jpeg", p.width, p.height);
+                }
+                writeFileAtomic(meta, metadataFile(all));
+            }
+            Args a = tagArgs(t, m, ext, S(media), pic, change, S(meta), S(tagged));
+            logCommand(a);
+            auto r = runProcess(a, [&](const std::string& line, bool isErr) { if (isErr) { Lock l(mutex); log(line); } }, &j->cancel);
+            if (j->cancel) return finish(Job::Cancelled, "");
+            if (r.started && r.exitCode == 0) { fs::remove(media, ec); fs::rename(tagged, media, ec); }
+            else { Lock l(mutex); log("Writing the tags didn't work, so the file keeps its original ones."); }
+        }
+        if (stem != S(media.stem())) { // side files such as subtitles take the new name too
+            std::string was = S(media.stem());
+            std::vector<fs::path> all;
+            for (auto& x : fs::directory_iterator(media.parent_path(), ec)) if (x.is_regular_file()) all.push_back(x.path());
+            for (auto& p : all) {
+                std::string n = S(p.filename());
+                if (n.rfind(was, 0) != 0) continue;
+                fs::path to = p.parent_path() / P(stem + n.substr(was.size()));
+                std::error_code e2;
+                fs::rename(p, to, e2);
+                if (!e2 && p == media) media = to;
+            }
+        }
+    }
+
+    // Step 4: move everything to its final place
+    if (!j->subdir.empty()) outDir /= P(safeFileName(j->subdir));
     std::string result;
     std::vector<fs::path> files;
     for (auto& e : fs::recursive_directory_iterator(root, ec)) if (e.is_regular_file()) files.push_back(e.path());
@@ -1109,4 +1316,232 @@ void Engine::updateApp() {
     }
     if (ec) { fs::remove(fresh, ec); return done(UpFailed, "Spool can't replace itself in this folder. Move it somewhere like Documents."); }
     done(UpReady);
+}
+
+// ================================================================= history
+
+void Engine::indexHistory(size_t i) {
+    const HistoryItem& h = history[i];
+    if (h.local) return;
+    byKey.emplace(h.key, i);
+    std::string k = linkKey(h.url);
+    if (k != h.key) byKey.emplace(k, i);
+}
+
+void Engine::addHistory(const Job& j) {
+    HistoryItem h;
+    h.key = j.key; h.url = j.source; h.result = j.result; h.title = S(P(j.result).stem()); h.local = j.local; h.audio = j.format.audioOnly;
+    h.format = S(P(j.result).extension()).substr(j.result.empty() ? 0 : 1);
+    h.when = nowSeconds();
+    if (history.size() >= 50000) { history.erase(history.begin(), history.begin() + 5000); byKey.clear(); for (size_t i = 0; i < history.size(); i++) indexHistory(i); }
+    history.push_back(h);
+    indexHistory(history.size() - 1);
+    onDisk.erase(h.result);
+    historyDirty = true;
+}
+
+bool Engine::fileThere(const std::string& path) {
+    long long now = nowSeconds();
+    auto& c = onDisk[path];
+    if (c.second < now - 5) { std::error_code ec; c = {fs::exists(P(path), ec), now}; }
+    return c.first;
+}
+
+const HistoryItem* Engine::owned(const std::string& key, const std::string& url, bool audio) {
+    const HistoryItem* best = nullptr;
+    for (const std::string& k : {key, linkKey(url)}) {
+        auto [a, b] = byKey.equal_range(k);
+        for (auto i = a; i != b; ++i) {
+            const HistoryItem& h = history[i->second];
+            if (h.audio != audio || (best && best->when >= h.when)) continue;
+            if (fileThere(h.result)) best = &h;
+        }
+    }
+    return best;
+}
+
+void Engine::removeHistory(size_t i) {
+    Lock l(mutex);
+    if (i >= history.size()) return;
+    history.erase(history.begin() + (long)i);
+    byKey.clear();
+    for (size_t k = 0; k < history.size(); k++) indexHistory(k);
+    historyDirty = true;
+}
+void Engine::clearHistory() { Lock l(mutex); history.clear(); byKey.clear(); historyDirty = true; }
+
+void Engine::save(bool force) {
+    std::string a, b;
+    {
+        Lock l(mutex);
+        if (historyDirty.exchange(false)) a = historyText(history);
+        if (sessionDirty.exchange(false) || force) {
+            Session s;
+            int done = 0;
+            for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+                auto& j = **it;
+                if (j.state == Job::Done && ++done > 200) continue; // older ones are in the history
+                int st = j.state == Job::Running ? (int)Job::Queued : (int)j.state;
+                s.jobs.push_back({j.uid, j.key, j.source, j.outDir, j.subdir, j.title, j.error, j.result, j.local, st, j.format, j.tags});
+            }
+            std::reverse(s.jobs.begin(), s.jobs.end());
+            for (auto& c : cards) s.cards.push_back({c->url, c->local, c->maxHeight, c->cutFrom, c->cutTo, c->tags});
+            for (auto& f : follows) s.follows.push_back(*f);
+            b = sessionText(s);
+        }
+    }
+    if (!a.empty()) saveLibraryFile("history.json", a);
+    if (!b.empty()) saveLibraryFile("session.json", b);
+}
+
+void Engine::addFiles(const std::vector<std::string>& paths) {
+    Lock l(mutex);
+    for (auto& p : paths) {
+        if (std::any_of(cards.begin(), cards.end(), [&](auto& c) { return c->url == p; })) continue;
+        auto c = std::make_shared<LinkCard>();
+        c->id = nextId++;
+        c->url = p;
+        c->local = true;
+        cards.insert(cards.begin(), c);
+        lookups.push_back(c);
+    }
+    touch();
+    wake.notify_all();
+}
+
+// =============================================================== following
+
+void Engine::follow(int cardId, const Format& base, bool everything, bool ownFolder) {
+    Lock l(mutex);
+    for (auto& c : cards) {
+        if (c->id != cardId || !c->isList) continue;
+        auto f = std::make_shared<Follow>();
+        f->uid = newUid();
+        f->url = c->url;
+        f->title = c->title;
+        f->format = c->fit(base);
+        if (ownFolder) f->subdir = safeFileName(c->title);
+        f->total = (int)c->entries.size();
+        f->lastCheck = nowSeconds();
+        f->baseline = c->entries.size() >= 1000; // the lookup stops there, so the rest still has to be noted
+        for (auto& e : c->entries) f->seen.insert(e.key);
+        if (everything)
+            for (auto& e : c->entries) {
+                if (cfg.warnOwned && owned(e.key, e.url, f->format.audioOnly)) continue;
+                queueUrl(e.url, e.title, f->format, e.key);
+                jobs.back()->subdir = f->subdir;
+                f->fetched++;
+            }
+        std::erase_if(follows, [&](auto& x) { return x->url == f->url; });
+        follows.push_back(f);
+        touch();
+        removeCard(cardId);
+        return;
+    }
+}
+
+void Engine::checkFollow(const std::string& uid) {
+    Lock l(mutex);
+    for (auto& f : follows) if (f->uid == uid || uid.empty()) f->lastCheck = 0;
+    wake.notify_all();
+}
+void Engine::removeFollow(const std::string& uid) { Lock l(mutex); std::erase_if(follows, [&](auto& f) { return f->uid == uid; }); touch(); }
+
+void Engine::followLoop() {
+    Lock l(mutex);
+    wake.wait_for(l, std::chrono::seconds(6), [&] { return quit; });
+    while (!quit) {
+        std::shared_ptr<Follow> due;
+        if (tools.ready() && !holdStarts)
+            for (auto& f : follows) if (!f->paused && nowSeconds() - f->lastCheck >= cfg.followHours * 3600LL) { due = f; break; }
+        if (!due) { wake.wait_for(l, std::chrono::seconds(30)); continue; }
+        due->checking = true;
+        due->lastCheck = nowSeconds();
+        looking++;
+        Args a = baseArgs(cfg, tools);
+        for (auto* x : {"-J", "--flat-playlist", "--no-playlist", "--playlist-end", "20000", "--"}) a.push_back(x);
+        a.push_back(due->url);
+        l.unlock();
+        std::string out, err;
+        auto r = runProcess(a, [&](const std::string& s, bool isErr) { if (!isErr) out += s; else if (s.rfind("ERROR:", 0) == 0) err = s; }, &stopAll);
+        json j = json::parse(out, nullptr, false);
+        LinkCard c;
+        c.url = due->url;
+        if (j.is_object()) parseLookup(j, c);
+        l.lock();
+        looking--;
+        due->checking = false;
+        wake.notify_all();
+        if (quit) break;
+        bool still = std::find(follows.begin(), follows.end(), due) != follows.end();
+        if (!still) continue;
+        touch();
+        if (!r.started || !j.is_object() || !c.isList) { due->error = r.started ? friendlyError(err) : r.error; continue; }
+        due->error.clear();
+        due->total = (int)c.entries.size();
+        for (auto& e : c.entries) {
+            bool fresh = !due->seen.count(e.key) && !due->seen.count(linkKey(e.url));
+            due->seen.insert(e.key);
+            if (!fresh || due->baseline || (cfg.warnOwned && owned(e.key, e.url, due->format.audioOnly))) continue;
+            queueUrl(e.url, e.title, due->format, e.key);
+            jobs.back()->subdir = due->subdir;
+            due->fetched++;
+        }
+        due->baseline = false;
+    }
+}
+
+// ================================================================= preview
+
+void Engine::openPreview(int cardId) {
+    Lock l(mutex);
+    closePreview();
+    for (auto& c : cards) {
+        if (c->id != cardId) continue;
+        preview = std::make_shared<Preview>();
+        preview->cardId = cardId;
+        background++;
+        std::thread([this, p = preview, src = c->url, local = c->local, d = c->duration] { loadPreview(p, src, local, d); background--; }).detach();
+    }
+}
+void Engine::closePreview() { Lock l(mutex); if (preview) preview->cancel = true; preview.reset(); }
+
+void Engine::loadPreview(std::shared_ptr<Preview> p, std::string source, bool local, double duration) {
+    auto fail = [&](const std::string& e) { Lock l(mutex); p->error = e; p->state = Preview::Failed; };
+    if (duration > 4 * 3600) return fail("This is too long to load here. Type the times under Cut instead.");
+    fs::path dir = dataDir() / "preview" / newUid();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    struct Clean { fs::path d; ~Clean() { std::error_code e; fs::remove_all(d, e); } } clean{dir};
+    Tools t;
+    Args a;
+    { Lock l(mutex); t = tools; a = baseArgs(cfg, t); }
+    std::string file = source;
+    if (!local) {
+        // The lightest sound that's still good enough to hear where to cut.
+        for (auto* x : {"--no-playlist", "-f", "ba[abr<=100]/wa/ba/b", "-o", "sound.%(ext)s", "-P"}) a.push_back(x);
+        for (auto& x : {S(dir), std::string("--"), source}) a.push_back(x);
+        std::string err;
+        auto r = runProcess(a, [&](const std::string& s, bool e) { if (e && s.rfind("ERROR:", 0) == 0) err = s; }, &p->cancel);
+        if (p->cancel) return;
+        if (!r.started || r.exitCode != 0) return fail(friendlyError(err));
+        file.clear();
+        for (auto& x : fs::directory_iterator(dir, ec)) if (x.is_regular_file()) file = S(x.path());
+        if (file.empty()) return fail("The sound couldn't be loaded.");
+    }
+    auto pcm = std::make_shared<Pcm>();
+    bool lengthy = duration > 15 * 60; // keep memory use sensible for long mixes
+    pcm->rate = lengthy ? 16000 : 32000;
+    pcm->channels = lengthy ? 1 : 2;
+    fs::path raw = dir / "sound.raw";
+    auto r = runProcess({S(t.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", file, "-vn", "-f", "s16le", "-ac", std::to_string(pcm->channels), "-ar", std::to_string(pcm->rate), S(raw)}, nullptr, &p->cancel);
+    if (p->cancel) return;
+    std::string data;
+    if (!r.started || r.exitCode != 0 || !readFile(raw, data) || data.size() < 4) return fail("There's no sound in this one that can be played.");
+    pcm->samples.resize(data.size() / 2 / pcm->channels * pcm->channels);
+    memcpy(pcm->samples.data(), data.data(), pcm->samples.size() * 2);
+    pcm->buildPeaks();
+    Lock l(mutex);
+    p->pcm = pcm;
+    p->state = Preview::Ready;
 }

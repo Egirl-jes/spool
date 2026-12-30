@@ -22,6 +22,10 @@ If YouTube downloads start failing, press **Settings > Update downloader**. YouT
 
 - **Video:** MP4, MKV, WebM, MOV, AVI. Any quality the video has, up to 8K. Frame rate, HDR, codec, re-encoding on CPU, NVIDIA, AMD or Intel.
 - **Sound:** MP3, M4A, Opus, OGG, FLAC, WAV, or the untouched original. Bitrate, sample rate, bit depth, channels, volume, loudness, fades, speed, pitch.
+- **Tags and cover:** press **Edit** on a track to fix its title, artist, album or cover first. "Artist - Song (Official Video)" is cleaned up by itself.
+- **Trim:** press **Trim** to listen and drag the start and end on the waveform.
+- **History:** Spool remembers what you downloaded, warns you about repeats and picks up unfinished downloads.
+- **Following:** follow a playlist and new tracks download by themselves while Spool is open.
 - **Both:** cutting, cover art, tags, chapters, subtitles, file names, and raw yt-dlp or ffmpeg options.
 - **Look:** Modern or Legacy style, every colour (the logo and taskbar icon follow the accent), font, size, density, corners for panels, buttons, bars and pictures, outlines, 3D edges, opacity, background picture, progress bar, menu position, app name. Themes can be saved and shared.
 
@@ -41,11 +45,13 @@ From Linux with mingw-w64: `cmake -B build -DCMAKE_TOOLCHAIN_FILE=mingw.cmake`. 
 | `src/ui.cpp` | every screen |
 | `src/settings.cpp` | built-in themes and presets |
 | `src/engine.cpp` | the queue and all yt-dlp / ffmpeg commands |
+| `src/library.cpp` | history, followed playlists, title clean-up |
+| `src/player.cpp` | playback in the trimmer |
 | `src/util.cpp` | Windows plumbing |
 | `src/main.cpp` | window and render loop |
 
 ## Libraries
 
-Dear ImGui (MIT), GLFW (zlib), nlohmann/json (MIT), miniz (MIT), stb_image (public domain). Their licences are in `third_party`.
+Dear ImGui (MIT), GLFW (zlib), nlohmann/json (MIT), miniz (MIT), miniaudio (public domain), stb_image (public domain). Their licences are in `third_party`.
 
 Only save things you made, have permission for, or that are free to share. YouTube's terms don't allow downloads without permission.
