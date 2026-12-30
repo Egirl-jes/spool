@@ -1,0 +1,46 @@
+# Every push to the main branch builds Spool.exe and publishes it as the newest release.
+# Copies of Spool built here look for that release and update themselves.
+name: Release Spool
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: 1.3.${{ github.run_number }}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Windows compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq g++-mingw-w64-x86-64
+
+      - name: Run the tests
+        run: |
+          gcc -O1 -c third_party/single/miniz.c -o /tmp/miniz.o
+          g++ -std=c++20 -O1 -Ithird_party/single tests/tests.cpp src/util.cpp src/settings.cpp src/engine.cpp /tmp/miniz.o -o /tmp/tests -lpthread
+          SPOOL_DATA=/tmp/spool-data /tmp/tests
+
+      - name: Build Spool.exe
+        run: |
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$PWD/mingw.cmake" -DSPOOL_VERSION="$VERSION" -DSPOOL_REPO="$GITHUB_REPOSITORY"
+          cmake --build build -j"$(nproc)" --target Spool
+          cp build/Spool.exe .
+          echo "$VERSION $(sha256sum Spool.exe | cut -d' ' -f1)" > version.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$VERSION" Spool.exe version.txt --title "Spool $VERSION" --notes "$(git log -1 --pretty=%B)" --target "$GITHUB_SHA" --latest

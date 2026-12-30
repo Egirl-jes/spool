@@ -1,0 +1,211 @@
+// Runs without a network. Uses real yt-dlp/ffmpeg on local media when SPOOL_MEDIA_URL and SPOOL_MEDIA_FILE are set.
+#include "../src/engine.h"
+#include "miniz.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+
+static int bad = 0, good = 0;
+#define CHECK(x) do { if (x) good++; else { bad++; printf("FAILED line %d: %s\n", __LINE__, #x); } } while (0)
+static bool has(const std::vector<std::string>& a, const std::string& k, const std::string& v = "\1") {
+    for (size_t i = 0; i < a.size(); i++) if (a[i] == k && (v == "\1" || (i + 1 < a.size() && a[i + 1] == v))) return true;
+    return false;
+}
+
+static void links() {
+    auto l = extractLinks("yo https://youtu.be/abc123?t=5, www.youtube.com/watch?v=xyz\nhttps://soundcloud.com/a/b (https://on.soundcloud.com/q)");
+    CHECK(l.size() == 4 && l[0] == "https://youtu.be/abc123?t=5" && l[1] == "https://www.youtube.com/watch?v=xyz");
+    CHECK(extractLinks("https://evil.com/youtube.com https://youtube.com.evil.com/x https://notyoutube.com/x https://youtube.com@evil.com/x https://youtube.com").empty());
+    CHECK(extractLinks("--exec=calc file:///c:/x").empty());
+    CHECK(extractLinks("https://youtu.be/a https://youtu.be/a").size() == 1);
+    CHECK(extractLinks("https://youtu.be/ahttps://soundcloud.com/x/yhttps://youtu.be/b").size() == 3);
+}
+static void times() {
+    double t;
+    CHECK(parseTime("1:23", t) && t == 83);
+    CHECK(parseTime("1:02:03.5", t) && t == 3723.5);
+    CHECK(!parseTime("", t) && !parseTime("abc", t) && !parseTime("1:", t) && !parseTime("1:2:3:4", t) && !parseTime("-5", t));
+    CHECK(fmtTime(3723) == "1:02:03" && fmtTime(59) == "0:59");
+}
+static void args() {
+    Settings s; Tools t{"y", "/b/ffmpeg", "/b/ffprobe", "/b/deno"};
+    Format f; f.maxHeight = 1080; f.maxFps = 60;
+    auto a = ytdlpArgs(f, s, t, "/w", "https://youtu.be/x");
+    CHECK(has(a, "-S", "res:1080,fps:60,vcodec:h264,acodec:aac") && a[a.size() - 2] == "--" && has(a, "--merge-output-format", "mkv") && has(a, "--js-runtimes", "deno:/b/deno"));
+    f.compat = false;
+    a = ytdlpArgs(f, s, t, "/w", "https://youtu.be/x");
+    CHECK(has(a, "-S", "res:1080,fps:60,acodec:aac") && has(a, "--remux-video", "mp4"));
+    f = Format{}; f.audioOnly = true; f.bitrate = 192;
+    a = ytdlpArgs(f, s, t, "/w", "u");
+    CHECK(has(a, "--audio-format", "mp3") && has(a, "--audio-quality", "192K") && !needsOwnPass(f));
+    f.normalize = true;
+    a = ytdlpArgs(f, s, t, "/w", "u");
+    CHECK(needsOwnPass(f) && has(a, "--audio-format", "flac") && !has(a, "--embed-thumbnail"));
+    f = Format{}; f.container = "webm";
+    CHECK(!has(ytdlpArgs(f, s, t, "/w", "u"), "--embed-thumbnail"));
+}
+static void lookup() {
+    LinkCard c;
+    parseLookup(nlohmann::json::parse(R"({"title":"T","uploader":"U","duration":100,"formats":[
+      {"format_note":"storyboard","vcodec":"none","acodec":"none","ext":"mhtml"},
+      {"vcodec":"none","acodec":"opus","abr":130,"filesize":1000},
+      {"vcodec":"avc1","acodec":"none","width":1920,"height":1080,"fps":30,"tbr":4000,"filesize":5000,"format_note":"1080p"},
+      {"vcodec":"vp9","acodec":"none","width":1920,"height":1080,"fps":60,"tbr":3000,"filesize":4000,"format_note":"1080p60"},
+      {"vcodec":"vp9.2","acodec":"none","width":3840,"height":1600,"fps":60,"tbr":20000,"filesize":90000,"format_note":"2160p60 HDR","dynamic_range":"HDR10"}]})"), c);
+    CHECK(c.qualities.size() == 2 && c.qualities[0].label == "2160p60" && c.qualities[0].hdr && c.qualities[0].bytes == 91000);
+    CHECK(c.qualities[1].label == "1080p60" && c.audioInfo == "Opus, 130 kbps");
+    LinkCard p;
+    parseLookup(nlohmann::json::parse(R"({"_type":"playlist","title":"L","entries":[{"url":"https://www.youtube.com/watch?v=1","title":"a"},{"url":"https://evil.com/x"},{"url":"https://soundcloud.com/a/song-name"},null]})"), p);
+    CHECK(p.isList && p.entries.size() == 2 && p.entries[1].title == "song-name");
+}
+static void updates() {
+    CHECK(newerVersion("1.10.0", "1.9.3") && newerVersion("1.2.1", "1.2") && !newerVersion("1.2.0", "1.2") && !newerVersion("1.1.9", "1.2.0"));
+    std::string v, h, sha(64, 'a');
+    CHECK(parseUpdateFile("1.2.34 " + sha + "\r\n", v, h) && v == "1.2.34" && h == sha);
+    CHECK(!parseUpdateFile("", v, h) && !parseUpdateFile("<html> not found", v, h) && !parseUpdateFile("1.2.3 abc", v, h));
+}
+static void soundOnly() {
+    LinkCard c; c.url = "https://soundcloud.com/a/b"; c.state = LinkCard::Ready;
+    Format f;
+    CHECK(c.fit(f).audioOnly && soundOnlySite("https://on.soundcloud.com/x") && !soundOnlySite("https://youtu.be/x"));
+    c.url = "https://youtu.be/x"; c.qualities.push_back({}); c.maxHeight = 720;
+    CHECK(!c.fit(f).audioOnly && c.fit(f).maxHeight == 720);
+}
+static void settings() {
+    Theme t = builtInThemes()[1], u = builtInThemes()[0];
+    CHECK(themeFromText(themeToText(t), u) && u.name == t.name && std::fabs(u.accent.g - t.accent.g) < 1e-4);
+    CHECK(!themeFromText("hello", u) && !themeFromText("{}", u) && !themeFromText(R"({"bg":3,"accent":"x"})", u));
+    Settings s = loadSettings();
+    s.appTitle = "Zoë 🎧"; s.format.bitrate = 9999;
+    CHECK(saveSettings(s));
+    Settings r = loadSettings();
+    CHECK(r.appTitle == "Zoë 🎧" && r.format.bitrate == 320 && r.presets.size() == s.presets.size());
+    // A file from the first version keeps the user's colours and gains the new fields.
+    writeFileAtomic(dataDir() / "settings.json", R"({"appTitle":"Mine","menuPosition":0,"winW":1180,"winH":780,"format":{"encoder":"cpu"},"theme":{"name":"x","rounding":2,"fontSize":17,"control":{"r":0.5,"g":0.25,"b":0}}})");
+    r = loadSettings();
+    CHECK(r.appTitle == "Mine" && r.menuPosition == 2 && r.winW == 960 && r.format.encoder == "auto" && r.format.compat);
+    CHECK(r.theme.field.r == 0.5f && r.theme.roundControls == 1.5f && r.theme.fontSize == 16 && r.otherTheme.style == 1);
+    writeFileAtomic(dataDir() / "settings.json", "{broken");
+    CHECK(loadSettings().appTitle == "Spool");
+}
+
+static MediaInfo probeFile(Engine& e, const std::string& p) {
+    std::string out;
+    runProcess({S(e.tools.ffprobe), "-v", "error", "-show_streams", "-show_format", "-of", "json", "-i", p}, [&](const std::string& s, bool er) { if (!er) out += s; });
+    return parseProbe(out);
+}
+
+static void media(const std::string& url, const std::string& file) {
+    Settings s = loadSettings();
+    fs::path root = dataDir() / "out dir é";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    s.audioDir = S(root / "a"); s.videoDir = S(root / "v"); s.parallelJobs = 4;
+    Engine e(s);
+    CHECK(e.tools.ready());
+    if (!e.tools.ready()) return;
+    struct Case { const char* name; int local; // 0 single file, 1 local, 2 page with cover, 3 stream with many qualities
+        std::function<void(Format&)> set; const char* ext; std::function<bool(const MediaInfo&)> ok; };
+    auto dur = [](const MediaInfo& m, double d, double tol = 0.35) { return std::fabs(m.duration - d) < tol; };
+    std::vector<Case> cases = {
+        {"dl mp4", false, [](Format&) {}, ".mp4", [&](auto& m) { return m.videoCodec == "h264" && m.shortSide == 720 && dur(m, 12); }},
+        {"dl mkv", false, [](Format& f) { f.container = "mkv"; }, ".mkv", [&](auto& m) { return dur(m, 12); }},
+        {"dl webm (converts)", false, [](Format& f) { f.container = "webm"; }, ".webm", [&](auto& m) { return dur(m, 12); }},
+        {"dl mov", false, [](Format& f) { f.container = "mov"; }, ".mov", [&](auto& m) { return m.videoCodec == "h264"; }},
+        {"dl h265 trimmed", false, [](Format& f) { f.reencode = "h265"; f.start = "0:02"; f.end = "0:06"; f.encodeSpeed = 0; }, ".mp4", [&](auto& m) { return m.videoCodec == "hevc" && dur(m, 4); }},
+        {"dl mp3 320", false, [](Format& f) { f.audioOnly = true; }, ".mp3", [&](auto& m) { return m.audioCodec == "mp3" && m.video < 0; }},
+        {"dl m4a", false, [](Format& f) { f.audioOnly = true; f.audioFormat = "m4a"; }, ".m4a", [&](auto& m) { return m.audioCodec == "aac"; }},
+        {"dl ogg", false, [](Format& f) { f.audioOnly = true; f.audioFormat = "ogg"; }, ".ogg", [&](auto& m) { return m.audioCodec == "vorbis"; }},
+        {"dl opus", false, [](Format& f) { f.audioOnly = true; f.audioFormat = "opus"; f.bitrate = 128; }, ".opus", [&](auto& m) { return m.audioCodec == "opus"; }},
+        {"dl wav", false, [](Format& f) { f.audioOnly = true; f.audioFormat = "wav"; }, ".wav", [&](auto& m) { return m.audioCodec == "pcm_s16le"; }},
+        {"dl original", false, [](Format& f) { f.audioOnly = true; f.audioFormat = "original"; }, ".m4a", [&](auto& m) { return m.audioCodec == "aac"; }},
+        {"dl mp3 all effects", false, [](Format& f) { f.audioOnly = true; f.normalize = true; f.gainDb = 2; f.fadeIn = 1; f.fadeOut = 1; f.speed = 1.5; f.channels = 1; f.start = "2"; f.end = "8"; }, ".mp3", [&](auto& m) { return dur(m, 4) && m.sampleRate == 48000; }},
+        {"dl flac 24", false, [](Format& f) { f.audioOnly = true; f.audioFormat = "flac"; f.bitDepth = 24; }, ".flac", [&](auto& m) { return m.audioCodec == "flac"; }},
+        {"page mp3 cover", 2, [](Format& f) { f.audioOnly = true; }, ".mp3", [&](auto& m) { return m.cover >= 0; }},
+        {"page opus cover", 2, [](Format& f) { f.audioOnly = true; f.audioFormat = "opus"; }, ".opus", [&](auto& m) { return m.cover >= 0; }},
+        {"page mp4 cover", 2, [](Format&) {}, ".mp4", [&](auto& m) { return m.cover >= 0 && m.shortSide == 720; }},
+        {"page mp3 loud cover", 2, [](Format& f) { f.audioOnly = true; f.normalize = true; f.saveCover = true; }, ".mp3", [&](auto& m) { return m.cover >= 0; }},
+        {"page m4a fade cover", 2, [](Format& f) { f.audioOnly = true; f.audioFormat = "m4a"; f.fadeIn = 1; }, ".m4a", [&](auto& m) { return m.cover >= 0; }},
+        {"page flac cover", 2, [](Format& f) { f.audioOnly = true; f.audioFormat = "flac"; }, ".flac", [&](auto& m) { return m.cover >= 0; }},
+        {"page mov cover", 2, [](Format& f) { f.container = "mov"; }, ".mov", [&](auto& m) { return m.shortSide == 720; }},
+        {"page mp4 cut cover", 2, [](Format& f) { f.start = "2"; f.end = "8"; }, ".mp4", [&](auto& m) { return m.cover >= 0 && dur(m, 6, 0.6); }},
+        {"page mkv h264 cover", 2, [](Format& f) { f.container = "mkv"; f.reencode = "h264"; f.encodeSpeed = 0; }, ".mkv", [&](auto& m) { return m.shortSide == 720; }},
+        {"stream best (4K)", 3, [](Format&) {}, ".mp4", [&](auto& m) { return m.shortSide == 2160 && m.audioCodec == "aac"; }},
+        {"stream max 1080", 3, [](Format& f) { f.maxHeight = 1080; }, ".mp4", [&](auto& m) { return m.shortSide == 1080; }},
+        {"stream max 480", 3, [](Format& f) { f.maxHeight = 480; f.container = "mkv"; }, ".mkv", [&](auto& m) { return m.shortSide == 360; }},
+        {"vp9 plays anywhere", 4, [](Format&) {}, ".mp4", [&](auto& m) { return m.videoCodec == "h264" && m.pixFmt == "yuv420p" && m.audioCodec == "aac"; }},
+        {"vp9 kept", 4, [](Format& f) { f.compat = false; }, ".mp4", [&](auto& m) { return m.videoCodec == "vp9"; }},
+        {"broken gpu falls back", 1, [](Format& f) { f.reencode = "h264"; f.encoder = "nvenc"; }, ".mp4", [&](auto& m) { return m.videoCodec == "h264"; }},
+        {"stream mp3", 3, [](Format& f) { f.audioOnly = true; }, ".mp3", [&](auto& m) { return m.audioCodec == "mp3"; }},
+        {"file mp3 vbr", true, [](Format& f) { f.audioOnly = true; f.vbr = true; f.sampleRate = 44100; }, ".mp3", [&](auto& m) { return m.sampleRate == 44100; }},
+        {"file opus", true, [](Format& f) { f.audioOnly = true; f.audioFormat = "opus"; f.speed = 0.8f; f.keepPitch = false; }, ".opus", [&](auto& m) { return dur(m, 15); }},
+        {"file wav 24/96", true, [](Format& f) { f.audioOnly = true; f.audioFormat = "wav"; f.bitDepth = 24; f.sampleRate = 96000; }, ".wav", [&](auto& m) { return m.audioCodec == "pcm_s24le" && m.sampleRate == 96000; }},
+        {"file shrink 480", true, [](Format& f) { f.maxHeight = 480; }, ".mp4", [&](auto& m) { return m.shortSide == 480; }},
+        {"file mkv copy", true, [](Format& f) { f.container = "mkv"; }, ".mkv", [&](auto& m) { return m.videoCodec == "h264" && m.shortSide == 720; }},
+        {"file avi", true, [](Format& f) { f.container = "avi"; }, ".avi", [&](auto& m) { return m.audioCodec == "mp3" && m.videoCodec == "mpeg4" && std::fabs(m.fps - 30) < .1; }},
+        {"file webm", true, [](Format& f) { f.container = "webm"; f.maxHeight = 240; f.encodeSpeed = 0; }, ".webm", [&](auto& m) { return m.videoCodec == "vp9" && m.audioCodec == "opus"; }},
+        {"file av1 15fps", true, [](Format& f) { f.reencode = "av1"; f.maxHeight = 240; f.maxFps = 15; f.encodeSpeed = 0; }, ".mp4", [&](auto& m) { return m.videoCodec == "av1" && std::fabs(m.fps - 15) < .1; }},
+        {"file exact cut", true, [](Format& f) { f.start = "3.3"; f.end = "5.8"; f.exactCut = true; }, ".mp4", [&](auto& m) { return dur(m, 2.5, 0.12); }},
+    };
+    for (auto& c : cases) {
+        Format f;
+        c.set(f);
+        f.fileName = std::string("sub/%(title)s ") + c.name;
+        std::replace(f.fileName.begin() + 4, f.fileName.end(), '/', '-');
+        if (c.local == 1) e.queueFile(file, f); else e.queueUrl(url + (c.local == 0 ? "clip.mp4" : c.local == 2 ? "page.html" : c.local == 3 ? "dash/m.mpd" : "vp9/m.mpd"), "x", f);
+    }
+    for (;;) {
+        { std::lock_guard l(e.mutex); bool wait = false; for (auto& j : e.jobs) wait |= j->state == Job::Queued || j->state == Job::Running; if (!wait) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    for (size_t i = 0; i < cases.size(); i++) {
+        auto& j = *e.jobs[i];
+        MediaInfo m = j.state == Job::Done ? probeFile(e, j.result) : MediaInfo{};
+        bool ok = j.state == Job::Done && S(P(j.result).extension()) == cases[i].ext && cases[i].ok(m);
+        printf("%s %-20s %s%s v=%s %dp %.1ffps a=%s %d dur=%.2f cover=%d\n", ok ? "ok  " : "FAIL", cases[i].name, S(P(j.result).filename()).c_str(), j.error.c_str(), m.videoCodec.c_str(), m.shortSide, m.fps, m.audioCodec.c_str(), m.sampleRate, m.duration, m.cover);
+        if (ok) good++; else { bad++; for (auto& l : j.log) printf("      %s\n", l.c_str()); }
+    }
+    for (auto& d : {root / "a", root / "v"}) for (auto& x : fs::directory_iterator(d)) CHECK(S(x.path().filename()).rfind(".spool-", 0) != 0);
+    // Cancelling leaves nothing behind.
+    Format f; f.reencode = "av1"; f.encodeSpeed = 2; f.quality = 1;
+    e.queueFile(file, f);
+    auto j = e.jobs.back();
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    e.cancel(j->id);
+    for (int i = 0; i < 60 && j->state != Job::Cancelled; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(j->state == Job::Cancelled && !fs::exists(root / "v" / (".spool-" + std::to_string(j->id))));
+}
+
+static void zips() {
+    // A tiny archive with one normal file and one that tries to climb out of the folder.
+    fs::path d = dataDir() / "ziptest";
+    std::error_code ec;
+    fs::remove_all(d, ec); fs::create_directories(d, ec);
+    mz_zip_archive z{};
+    auto make = [&](const char* second, const char* name) {
+        z = {};
+        void* mem = nullptr; size_t n = 0;
+        mz_zip_writer_init_heap(&z, 0, 0);
+        mz_zip_writer_add_mem(&z, "a/ok.txt", "hi", 2, 6);
+        mz_zip_writer_add_mem(&z, second, "yo", 2, 6);
+        mz_zip_writer_finalize_heap_archive(&z, &mem, &n);
+        writeFileAtomic(d / name, std::string((char*)mem, n));
+        mz_free(mem); mz_zip_writer_end(&z);
+    };
+    make("b.txt", "good.zip"); make("../evil.txt", "bad.zip");
+    std::string s;
+    CHECK(unzipAll(d / "good.zip", d / "g") && readFile(d / "g/a/ok.txt", s) && s == "hi" && fs::exists(d / "g/b.txt"));
+    CHECK(!unzipAll(d / "bad.zip", d / "h") && !fs::exists(d / "evil.txt"));
+    CHECK(unzipNamed(d / "good.zip", "OK.txt", d / "x.txt") && !unzipNamed(d / "good.zip", "nope", d / "y.txt"));
+}
+
+int main() {
+    zips();
+    links(); times(); args(); lookup(); soundOnly(); updates(); settings();
+    CHECK(splitArgs("-a \"b c\" d").size() == 3);
+    const char *u = getenv("SPOOL_MEDIA_URL"), *f = getenv("SPOOL_MEDIA_FILE");
+    if (u && f) media(u, f);
+    printf("%d passed, %d failed\n", good, bad);
+    return bad != 0;
+}
