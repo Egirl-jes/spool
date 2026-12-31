@@ -100,6 +100,7 @@ struct Settings {
     bool watchClipboard = false;
     bool soundWhenDone = true;
     bool cleanTitles = true;            // sound downloads: drop "(Official Video)", split "Artist - Song"
+    bool findTags = true;               // sound downloads: album, track number, date and genre from MusicBrainz
     bool dropArtist = false;            // sound downloads: "Artist - Song" is saved as just "Song"
     bool warnOwned = true;              // point out tracks that are already in the history
     int followHours = 6;

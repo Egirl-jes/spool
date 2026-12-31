@@ -1200,7 +1200,7 @@ TagEdit Ui::startingTags(const LinkCard& c) {
         t.fileName = splitName(t.fileName, who).title;
     }
     t.fileName = safeFileName(t.fileName);
-    t.album = c.album; t.genre = c.genre; t.year = c.year;
+    t.album = c.album; t.genre = c.genre; t.year = c.year; t.track = c.trackNo;
     return t;
 }
 
@@ -1239,8 +1239,13 @@ void Ui::tagEditor(LinkCard& c) {
     field("Artist", t.artist);
     field("Album", t.album);
     field("Genre", t.genre);
-    row("Year", [&] { SetNextItemWidth(70 * u); ch |= InputText("##year", &t.year); });
+    row("Year", [&] { SetNextItemWidth(70 * u); ch |= InputText("##year", &t.year); SameLine(); label("Track"); SameLine(); SetNextItemWidth(70 * u); ch |= InputTextWithHint("##track", "3/12", &t.track); });
     field("File name", t.fileName);
+    BeginDisabled(c.finding || trim(t.title).empty() || trim(t.artist).empty());
+    if (mainButton(c.finding ? "Searching###find" : "Find tags###find")) e.findTagsFor(c.id);
+    EndDisabled();
+    SetItemTooltip("Looks up the album, year, track number, genre and cover on MusicBrainz");
+    sameLineFor("Clean up");
     if (btn("Clean up")) { CleanName n = cleanName(t.title, t.artist); t.title = n.title; t.artist = n.artist; t.fileName = safeFileName(s.dropArtist ? splitName(stripJunk(t.fileName), t.artist).title : stripJunk(t.fileName)); ch = true; }
     SetItemTooltip("Drops things like (Official Video) and splits \"Artist - Song\"");
     sameLineFor("Swap artist and title");
@@ -1249,6 +1254,7 @@ void Ui::tagEditor(LinkCard& c) {
     if (btn("Name file from tags")) { t.fileName = safeFileName(t.artist.empty() || s.dropArtist ? t.title : t.artist + " - " + t.title); ch = true; }
     sameLineFor("Undo all");
     if (btn("Undo all")) { t = startingTags(c); e.touch(); ch = false; }
+    if (!c.foundNote.empty()) muted(c.foundNote.c_str());
     std::string ext = c.fit(s.format).ext();
     if (!t.cover.empty() && (ext == "wav" || ext == "webm" || ext == "mov" || ext == "avi")) colored("This format can't hold a cover. The tags still go in.", T->bad);
     EndGroup();
@@ -1758,6 +1764,8 @@ void Ui::settingsPage() {
     check("Play a sound when everything is done", &s.soundWhenDone);
     check("Clean up music titles", &s.cleanTitles);
     SetItemTooltip("Drops things like (Official Video) and splits \"Artist - Song\" into artist and title");
+    check("Find album, track number and genre for music", &s.findTags);
+    SetItemTooltip("Looks each song up on MusicBrainz by artist, title and length.\nIf nothing fits exactly, the site's own tags stay.");
     dropArtistCheck(s);
     check("Tell me about tracks I already have", &s.warnOwned);
     endBox();

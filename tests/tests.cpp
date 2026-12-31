@@ -91,6 +91,45 @@ static void names() {
     CHECK(linkKey("https://m.soundcloud.com/A/b/?utm=1") == linkKey("https://soundcloud.com/a/B") && linkKey("https://www.youtube.com/playlist?list=PL1") != linkKey("https://www.youtube.com/playlist?list=PL2"));
     CHECK(pictureBlock("abc", "image/png", 1, 1).size() % 4 == 0 && metadataFile({{"title", "a=b;c"}}) == ";FFMETADATA1\ntitle=a\\=b\\;c\n");
 }
+static const char* kLucky = R"j({"recordings":[
+ {"id":"r0","title":"Get Lucky","length":%d,"artist-credit":[{"name":"Tribute Band","artist":{"id":"x","name":"Tribute Band"}}],"releases":[{"id":"a","title":"Hits","status":"Official"}]},
+ {"id":"r1","title":"Get Lucky","length":%d,"disambiguation":"live","artist-credit":[{"name":"Daft Punk","artist":{"id":"dp","name":"Daft Punk"}}],"releases":[{"id":"b","title":"Live","status":"Official"}]},
+ {"id":"r2","title":"Get Lucky (feat. Pharrell Williams)","length":%d,"first-release-date":"2013-04-19","artist-credit":[{"name":"Daft Punk","joinphrase":" feat. ","artist":{"id":"dp","name":"Daft Punk"}},{"name":"Pharrell Williams","artist":{"id":"pw","name":"Pharrell Williams"}}],"releases":[
+   {"id":"c","title":"Now 85","status":"Official","date":"2013-04-01","artist-credit":[{"name":"Various Artists","artist":{"id":"va","name":"Various Artists"}}],"release-group":{"id":"g1","primary-type":"Album","secondary-types":["Compilation"]},"media":[{"position":1,"track-count":20,"track-offset":2}]},
+   {"id":"d","title":"Get Lucky","status":"Official","date":"2013-04-19","release-group":{"id":"g2","primary-type":"Single"},"media":[{"position":1,"track-count":1,"track-offset":0}]},
+   {"id":"e2","title":"Random Access Memories (10th)","status":"Official","date":"2023-05-12","release-group":{"id":"g3","primary-type":"Album"},"track-count":13,"media":[{"position":1,"track-count":13,"track-offset":7}]},
+   {"id":"e","title":"Random Access Memories","status":"Official","date":"2013-05-17","artist-credit":[{"name":"Daft Punk","artist":{"id":"dp","name":"Daft Punk"}}],"release-group":{"id":"g3","primary-type":"Album"},"track-count":13,"media":[{"position":1,"track-count":13,"track-offset":7}]}]}]})j";
+static std::string lucky(int ms) { char b[6000]; snprintf(b, sizeof b, kLucky, ms, ms, ms); return b; }
+
+static void songs() {
+    auto j = nlohmann::json::parse(lucky(369000));
+    SongInfo s = pickSong(j, "Daft Punk", "Get Lucky", 367);
+    CHECK(s.found && s.album == "Random Access Memories" && s.track == "8/13" && s.date == "2013-04-19" && s.artist == "Daft Punk feat. Pharrell Williams" && s.albumArtist == "Daft Punk" && s.disc.empty() && s.groupId == "g3");
+    CHECK(pickSong(j, "DAFT PUNK", "get lucky (ft. Pharrell)", 0).found && pickSong(j, "Daft Punk x Someone", "Get Lucky", 369).found);
+    CHECK(!pickSong(j, "Daft Punk", "Get Lucky", 248).found);           // another version
+    CHECK(!pickSong(j, "Daft Punk", "Get Lucky (slowed)", 369).found && !pickSong(j, "Daft Punk", "Lucky", 369).found && !pickSong(j, "bleood", "Get Lucky", 369).found);
+    CHECK(!pickSong(nlohmann::json(), "a", "b", 1).found && !pickSong(nlohmann::json::parse(R"({"recordings":[5,{"title":3}]})"), "a", "b", 1).found);
+    CHECK(plainName("Beyoncé") == "beyonce" && plainName("BEYONCÉ") == "beyonce" && plainName("Sigur Rós") == "sigurros" && plainName("A$AP Rocky") == "asaprocky" && plainName("Don’t Stop…") == "dontstop" && plainName("Żabson Łódź") == "zabsonlodz" && plainName("ß") == "s" && plainName("夜") == "夜");
+    CHECK(withoutGuests("Song (feat. X) [Night Remix]") == "Song [Night Remix]" && withoutGuests("Song ft. X") == "Song" && withoutGuests("Feat") == "Feat");
+    CHECK(urlEncode("a b&\"é") == "a%20b%26%22%C3%A9");
+    SongFinder f;
+    f.pauseMs = 5;
+    int asked = 0;
+    std::vector<std::string> urls;
+    f.fetch = [&](const std::string& url, const fs::path& to, const std::atomic<bool>*) -> std::string {
+        urls.push_back(url);
+        if (asked++ == 0) return "server answered 503"; // busy once
+        writeFileAtomic(to, url.find("/recording") != std::string::npos ? lucky(369000) : url.find("release-group") != std::string::npos ? R"({"genres":[]})" : R"({"genres":[{"name":"house","count":3},{"name":"nu-disco","count":9}]})");
+        return "";
+    };
+    std::string problem;
+    s = f.find("Daft Punk", "Get Lucky", 369, dataDir(), nullptr, problem);
+    CHECK(s.found && s.genre == "Nu-Disco" && asked == 4 && urls[0].find("recording%3A%22Get%20Lucky%22%20AND%20artist%3A%22Daft%20Punk%22") != std::string::npos);
+    f.find("Daft Punk", "Get Lucky", 369, dataDir(), nullptr, problem);
+    CHECK(asked == 5); // genres are remembered
+    f.fetch = [](auto&, auto&, auto*) { return std::string("no network"); };
+    CHECK(!f.find("Daft Punk", "Get Lucky", 369, dataDir(), nullptr, problem).found && problem == "no network");
+}
 static void library() {
     Session s;
     SavedJob j; j.uid = "00ff"; j.source = "https://youtu.be/a"; j.format.bitrate = 192; j.tags.on = true; j.tags.title = "Zoë";
@@ -143,6 +182,7 @@ static void media(const std::string& url, const std::string& file) {
     fs::path root = dataDir() / "out dir é";
     std::error_code ec;
     fs::remove_all(root, ec);
+    s.findTags = false; // no network in the tests
     s.audioDir = S(root / "a"); s.videoDir = S(root / "v"); s.parallelJobs = 4;
     Engine e(s);
     CHECK(e.tools.ready());
@@ -245,6 +285,34 @@ static void media(const std::string& url, const std::string& file) {
             else { bad++; printf("FAIL tags %s %s cover=%d title=%s artist=%s genre=%s dur=%.1f %s\n", ext.c_str(), j->result.c_str(), m.cover, m.tags["title"].c_str(), m.tags["artist"].c_str(), m.tags["genre"].c_str(), m.duration, j->error.c_str()); for (auto& l : j->log) printf("      %s\n", l.c_str()); }
         }
     }
+    {   // Tags and cover looked up, in a widescreen-cover MP3 and Opus, and in the editor
+        fs::path square = dataDir() / "square.jpg";
+        runProcess({S(e.tools.ffmpeg), "-v", "error", "-y", "-f", "lavfi", "-i", "color=blue:s=600x600:d=1", "-frames:v", "1", S(square)}, nullptr);
+        auto real = e.songs.fetch;
+        e.songs.pauseMs = 5;
+        e.songs.fetch = [&](const std::string& u, const fs::path& to, const std::atomic<bool>*) -> std::string {
+            std::string img;
+            if (u.find("coverartarchive") != std::string::npos) { if (u.find("1200") != std::string::npos) return "server answered 404"; readFile(square, img); writeFileAtomic(to, img); return ""; }
+            writeFileAtomic(to, u.find("/recording") != std::string::npos ? lucky(12000) : R"({"genres":[{"name":"disco","count":2}]})");
+            return "";
+        };
+        Settings d = s;
+        d.findTags = true;
+        e.updateSettings(d);
+        size_t first = e.jobs.size();
+        for (const char* x : {"mp3", "opus", "m4a", "flac"}) { Format f; f.audioOnly = true; f.audioFormat = x; e.queueUrl(url + "lucky.html", "x", f); }
+        for (int k = 0; k < 4; k++) {
+            auto j = e.jobs[first++];
+            for (int i = 0; i < 600 && j->state != Job::Done && j->state != Job::Failed; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            MediaInfo m = probeFile(e, j->result);
+            std::string track = m.tags.count("track") ? m.tags["track"] : m.tags["tracknumber"];
+            bool ok = m.tags["album"] == "Random Access Memories" && track.rfind("8", 0) == 0 && m.tags["genre"] == "Disco" && m.tags["date"] == "2013-04-19" && m.tags["title"] == "Get Lucky" && m.coverW == 600 && m.coverH == 600;
+            if (!ok) { printf("  %s album=%s track=%s genre=%s date=%s title=%s cover=%dx%d\n", j->result.c_str(), m.tags["album"].c_str(), track.c_str(), m.tags["genre"].c_str(), m.tags["date"].c_str(), m.tags["title"].c_str(), m.coverW, m.coverH); for (auto& l : j->log) printf("      %s\n", l.c_str()); }
+            CHECK(ok);
+        }
+        e.songs.fetch = real;
+        e.updateSettings(s);
+    }
     {   // Artist left out of the name, with three name patterns
         Settings d = s;
         d.dropArtist = true;
@@ -343,7 +411,7 @@ static void resume(const std::string& url) {
 
 int main() {
     zips();
-    links(); times(); args(); lookup(); names(); library(); soundOnly(); updates(); settings();
+    links(); times(); args(); lookup(); names(); songs(); library(); soundOnly(); updates(); settings();
     CHECK(splitArgs("-a \"b c\" d").size() == 3);
     const char *u = getenv("SPOOL_MEDIA_URL"), *f = getenv("SPOOL_MEDIA_FILE");
     if (u && f) { media(u, f); resume(u); }

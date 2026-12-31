@@ -30,7 +30,7 @@ jobs:
       - name: Run the tests
         run: |
           gcc -O1 -c third_party/single/miniz.c -o /tmp/miniz.o
-          g++ -std=c++20 -O1 -Ithird_party/single tests/tests.cpp src/util.cpp src/settings.cpp src/library.cpp src/player.cpp src/engine.cpp /tmp/miniz.o -o /tmp/tests -lpthread -ldl -lm
+          g++ -std=c++20 -O1 -Ithird_party/single tests/tests.cpp src/util.cpp src/settings.cpp src/library.cpp src/songinfo.cpp src/player.cpp src/engine.cpp /tmp/miniz.o -o /tmp/tests -lpthread -ldl -lm
           SPOOL_DATA=/tmp/spool-data /tmp/tests
 
       - name: Build Spool.exe

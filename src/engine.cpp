@@ -184,7 +184,7 @@ MediaInfo parseProbe(const std::string& text) {
         int idx = num(s, "index");
         std::string type = str(s, "codec_type"), codec = str(s, "codec_name");
         if (type == "video") {
-            if (s.contains("disposition") && num(s["disposition"], "attached_pic")) { if (m.cover < 0) { m.cover = idx; m.coverCodec = codec; } continue; }
+            if (s.contains("disposition") && num(s["disposition"], "attached_pic")) { if (m.cover < 0) { m.cover = idx; m.coverCodec = codec; m.coverW = num(s, "width"); m.coverH = num(s, "height"); } continue; }
             if (m.video >= 0) continue;
             m.video = idx;
             m.videoCodec = codec;
@@ -401,7 +401,8 @@ void parseLookup(const json& j, LinkCard& c) {
     };
     c.key = idKey(j, "extractor_key");
     if (c.key.empty()) c.key = linkKey(c.url);
-    c.trackTitle = jstr(j, "track"); c.trackArtist = jstr(j, "artist"); c.album = jstr(j, "album"); c.genre = jstr(j, "genre");
+    c.trackTitle = jstr(j, "track"); c.trackArtist = jstr(j, "artist"); c.album = jstr(j, "album"); if (jnum(j, "track_number") > 0) c.trackNo = std::to_string((int)jnum(j, "track_number"));
+    c.genre = jstr(j, "genre");
     if (jnum(j, "release_year") > 0) c.year = std::to_string((int)jnum(j, "release_year"));
     else if (jstr(j, "upload_date").size() == 8) c.year = jstr(j, "upload_date").substr(0, 4);
     c.isList = jstr(j, "_type") == "playlist" || j.contains("entries");
@@ -527,6 +528,12 @@ const char* const kUpdateBase = SPOOL_UPDATE_BASE;
 // =================================================================== engine
 
 Engine::Engine(const Settings& s) : cfg(s) {
+    userAgent = std::string("Spool/") + kAppVersion + " ( https://github.com/Egirl-jes/spool )"; // MusicBrainz asks for a name and a contact
+    songs.fetch = [this](const std::string& url, const fs::path& to, const std::atomic<bool>* c) {
+        std::string proxy;
+        { Lock l(mutex); proxy = trim(cfg.proxy); }
+        return httpDownload(url, to, proxy, nullptr, c ? c : &stopAll);
+    };
     { std::error_code ec; fs::remove_all(dataDir() / "preview", ec); }
     history = loadHistory();
     for (size_t i = 0; i < history.size(); i++) indexHistory(i);
@@ -548,6 +555,15 @@ Engine::Engine(const Settings& s) : cfg(s) {
         c->url = x.url; c->local = x.local; c->maxHeight = x.maxHeight; c->cutFrom = x.cutFrom; c->cutTo = x.cutTo; c->tags = x.tags;
         cards.push_back(c);
         lookups.push_back(c);
+    }
+    {   // Album covers nobody uses any more
+        std::set<std::string> used;
+        for (auto& j : jobs) used.insert(j->tags.cover);
+        for (auto& c : cards) used.insert(c->tags.cover);
+        std::error_code ec;
+        std::vector<fs::path> drop;
+        for (auto& x : fs::directory_iterator(dataDir() / "covers", ec)) if (!used.count(S(x.path()))) drop.push_back(x.path());
+        for (auto& p : drop) fs::remove(p, ec);
     }
     findTools();
     for (int i = 0; i < 8; i++) workers.emplace_back([this] { jobLoop(); });
@@ -764,7 +780,7 @@ void Engine::lookup(std::shared_ptr<LinkCard> c) {
         auto tag = [&](const char* k) { return m.tags.count(k) ? m.tags[k] : std::string(); };
         c->title = S(P(c->url).filename());
         c->uploader = tag("artist");
-        c->trackTitle = tag("title"); c->trackArtist = tag("artist"); c->album = tag("album"); c->genre = tag("genre"); c->year = tag("date").substr(0, 4);
+        c->trackTitle = tag("title"); c->trackArtist = tag("artist"); c->album = tag("album"); c->genre = tag("genre"); c->year = tag("date").substr(0, 4); c->trackNo = tag("track");
         c->duration = m.duration;
         c->key = "file:" + c->url;
         c->audioInfo = m.audioCodec;
@@ -906,6 +922,7 @@ void Engine::runJob(std::shared_ptr<Job> j) {
     hideFolder(work);
 
     fs::path media, cover;
+    double fullLength = 0; // before any cutting
     bool own = j->local || needsOwnPass(f);
 
     // Step 1: download
@@ -962,6 +979,7 @@ void Engine::runJob(std::shared_ptr<Job> j) {
     if (own) {
         { Lock l(mutex); j->step = "Converting"; j->speed = 0; j->eta = -1; }
         MediaInfo m = probe(t, S(media), &j->cancel);
+        fullLength = m.duration;
         if (j->cancel) return finish(Job::Cancelled, "");
         if (!m.ok || (m.audio < 0 && m.video < 0)) return finish(Job::Failed, "This file isn't audio or video that can be read.");
         if (f.audioOnly && m.audio < 0) return finish(Job::Failed, "There's no sound in this file.");
@@ -1035,6 +1053,8 @@ void Engine::runJob(std::shared_ptr<Job> j) {
         if (e.on) {
             const std::pair<const char*, const std::string*> want[] = {{"title", &e.title}, {"artist", &e.artist}, {"album", &e.album}, {"genre", &e.genre}, {"date", &e.year}};
             for (auto& [k, v] : want) if ((m.tags.count(k) ? m.tags[k] : "") != *v) change[k] = *v;
+            if (!e.track.empty()) change["track"] = e.track;
+            if (!e.albumArtist.empty()) change["album_artist"] = e.albumArtist;
             if (!safeFileName(e.fileName).empty()) stem = safeFileName(e.fileName);
         } else if ((s.cleanTitles || s.dropArtist) && f.audioOnly && !j->local) {
             std::string raw = m.tags.count("title") ? m.tags["title"] : "", who = m.tags.count("artist") ? m.tags["artist"] : "";
@@ -1053,6 +1073,26 @@ void Engine::runJob(std::shared_ptr<Job> j) {
             }
         }
         std::string pic;
+        if (s.findTags && f.audioOnly && f.embedTags && !j->local && !e.on && m.tags.count("title")) {
+            { Lock l(mutex); j->step = "Looking up tags"; j->speed = 0; j->eta = -1; }
+            CleanName q = cleanName(m.tags["title"], m.tags.count("artist") ? m.tags["artist"] : "");
+            std::string problem;
+            SongInfo i = songs.find(q.artist, q.title, fullLength > 0 ? fullLength : m.duration, work, &j->cancel, problem);
+            if (j->cancel) return finish(Job::Cancelled, "");
+            if (i.found) {
+                const std::pair<const char*, const std::string*> want[] = {{"artist", &i.artist}, {"album", &i.album}, {"album_artist", &i.albumArtist}, {"date", &i.date}, {"track", &i.track}, {"disc", &i.disc}, {"genre", &i.genre}};
+                for (auto& [k, v] : want) if (!v->empty() && (m.tags.count(k) ? m.tags[k] : "") != *v) change[k] = *v;
+                // A square cover from the site is the artist's own. A widescreen video still is not a cover.
+                int cw = m.coverW, ch = m.coverH;
+                if (m.cover < 0 && !cover.empty()) { MediaInfo p = probe(t, S(cover), &j->cancel); cw = p.width; ch = p.height; }
+                bool square = cw > 0 && std::abs(cw - ch) <= cw / 20;
+                fs::path art = work / "album.jpg";
+                if (f.embedCover && !square && songs.cover(i, art, &j->cancel)) pic = S(art);
+            }
+            Lock l(mutex);
+            log(i.found ? "MusicBrainz: " + i.artist + ", " + (i.album.empty() ? "no album" : i.album) + (i.track.empty() ? "" : ", track " + i.track)
+                        : problem.empty() ? "MusicBrainz doesn't know this one, so the site's own tags stay." : "MusicBrainz couldn't be reached (" + problem + "), so the site's own tags stay.");
+        }
         if (e.on && !e.cover.empty()) {
             fs::path to = work / "own-cover.jpg";
             auto r = runProcess({S(t.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", e.cover, "-frames:v", "1", "-vf", "scale=w='min(1500,iw)':h=-1", "-pix_fmt", "yuvj420p", "-q:v", "2", S(to)}, nullptr, &j->cancel);
@@ -1552,4 +1592,49 @@ void Engine::loadPreview(std::shared_ptr<Preview> p, std::string source, bool lo
     Lock l(mutex);
     p->pcm = pcm;
     p->state = Preview::Ready;
+}
+
+// =================================================================== tags
+
+void Engine::findTagsFor(int cardId) {
+    Lock l(mutex);
+    for (auto& c : cards) {
+        if (c->id != cardId || c->finding) continue;
+        c->finding = true;
+        c->foundNote.clear();
+        background++;
+        std::thread([this, c, artist = c->tags.artist, title = c->tags.title, d = c->duration, t = tools] {
+            fs::path dir = dataDir() / "covers", art;
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            std::string problem;
+            CleanName q = cleanName(title, artist);
+            SongInfo i = songs.find(q.artist, q.title, d, dir, &c->cancel, problem);
+            std::string thumb;
+            { Lock k(mutex); thumb = c->thumbFile; }
+            if (i.found) {
+                MediaInfo p = thumb.empty() ? MediaInfo{} : probe(t, thumb, &c->cancel);
+                bool square = p.width > 0 && std::abs(p.width - p.height) <= p.width / 20;
+                art = dir / (newUid() + ".jpg");
+                if (square || !songs.cover(i, art, &c->cancel)) art.clear();
+            }
+            {
+                Lock k(mutex);
+                c->finding = false;
+                if (i.found) {
+                    TagEdit& e = c->tags;
+                    e.on = true;
+                    e.title = q.title; e.artist = i.artist;
+                    if (!i.album.empty()) { e.album = i.album; e.albumArtist = i.albumArtist; }
+                    if (!i.date.empty()) e.year = i.date.substr(0, 4);
+                    if (!i.track.empty()) e.track = i.track;
+                    if (!i.genre.empty()) e.genre = i.genre;
+                    if (!art.empty()) e.cover = S(art);
+                    c->foundNote = "Found it on MusicBrainz.";
+                    touch();
+                } else c->foundNote = problem.empty() ? "MusicBrainz doesn't know this song. Check the title and artist, or fill it in yourself." : "MusicBrainz couldn't be reached: " + problem;
+            }
+            background--;
+        }).detach();
+    }
 }

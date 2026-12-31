@@ -26,6 +26,7 @@ RunResult runProcess(const std::vector<std::string>& argv,
                      const std::function<void(const std::string&, bool)>& onLine,
                      const std::atomic<bool>* cancel = nullptr);
 
+extern std::string userAgent;    // how downloads introduce themselves
 // HTTPS download to a file. Returns an empty string on success, else the reason.
 std::string httpDownload(const std::string& url, const fs::path& dest, const std::string& proxy,
                          const std::function<void(double)>& onProgress, const std::atomic<bool>* cancel);

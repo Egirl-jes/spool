@@ -27,6 +27,8 @@
 #include <unistd.h>
 #endif
 
+std::string userAgent = "Spool";
+
 // ------------------------------------------------------------------ strings
 
 fs::path P(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
@@ -384,9 +386,9 @@ std::string httpDownload(const std::string& url, const fs::path& dest, const std
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
     if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) return "bad address";
     std::wstring wproxy = W(proxy);
-    HINTERNET s = WinHttpOpen(L"Spool/1.0", proxy.empty() ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+    HINTERNET s = WinHttpOpen(W(userAgent).c_str(), proxy.empty() ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                               proxy.empty() ? WINHTTP_NO_PROXY_NAME : wproxy.c_str(), WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s && proxy.empty()) s = WinHttpOpen(L"Spool/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s && proxy.empty()) s = WinHttpOpen(W(userAgent).c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     HINTERNET c = s ? WinHttpConnect(s, host, uc.nPort, 0) : nullptr;
     HINTERNET q = c ? WinHttpOpenRequest(c, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
     std::string result;

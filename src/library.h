@@ -8,7 +8,7 @@
 // The user's own tags for one download. Only used when `on` is set.
 struct TagEdit {
     bool on = false;
-    std::string title, artist, album, genre, year;
+    std::string title, artist, album, albumArtist, genre, year, track;
     std::string fileName;           // without extension; empty = keep
     std::string cover;              // path of a picture to use; empty = keep
 };
@@ -49,6 +49,7 @@ std::string historyText(const std::vector<HistoryItem>& h);
 bool saveLibraryFile(const char* name, const std::string& text); // "session.json", "history.json"
 
 std::string linkKey(const std::string& url);  // the same track always gives the same key, however the link is written
+std::string plainName(const std::string& s);  // for comparing names
 std::string newUid();
 long long nowSeconds();
 std::string dateText(long long when);         // "30 Dec 2026"

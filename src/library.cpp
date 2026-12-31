@@ -12,7 +12,7 @@ using nlohmann::json;
 static void to_json(json& j, const Format& f) { j = formatToJson(f); }
 static void from_json(const json& j, Format& f) { f = formatFromJson(j); }
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TagEdit, on, title, artist, album, genre, year, fileName, cover)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TagEdit, on, title, artist, album, albumArtist, genre, year, track, fileName, cover)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(HistoryItem, key, url, title, result, format, audio, local, when)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Follow, uid, url, title, subdir, format, paused, baseline, lastCheck, total, fetched, error, seen)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SavedJob, uid, key, source, outDir, subdir, title, error, result, local, state, format, tags)
@@ -146,14 +146,26 @@ std::string stripJunk(const std::string& in) {
     return s.empty() ? tidy(in) : s;
 }
 
-// Letters and digits only, lower case, so "Mono Kid" and "monokid" compare equal.
-static std::string plain(const std::string& s) {
-    std::string o;
-    for (char c : lower(s)) if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (unsigned char)c >= 128) o += c;
+// Lower-case letters and digits only, accents removed: "Beyoncé" and "BEYONCE" compare equal, so do "Mono Kid" and "monokid".
+std::string plainName(const std::string& s) {
+    static const char* base = // U+00C0 to U+017F
+        "aaaaaaaceeeeiiiidnooooo*ouuuuytsaaaaaaaceeeeiiiidnooooo*ouuuuyty"
+        "aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkklllllllllln"
+        "nnnnnnnnooooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
+    std::string o, l = lower(s);
+    for (size_t i = 0; i < l.size(); i++) {
+        unsigned char c = (unsigned char)l[i], d = i + 1 < l.size() ? (unsigned char)l[i + 1] : 0;
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) o += (char)c;
+        else if (c == '$') o += 's';
+        else if (c >= 0xC3 && c <= 0xC5 && d) { char x = base[(c - 0xC3) * 64 + (d - 0x80)]; if (x != '*') o += x; i++; }
+        else if (c == 0xC2 && d) i++;                                  // signs like ©
+        else if (c == 0xE2 && d >= 0x80 && d <= 0x81) i += 2;          // curly quotes, dashes, dots
+        else if (c >= 0x80) o += (char)c;                              // other alphabets stay as they are
+    }
     return o;
 }
 static bool sameName(const std::string& a, const std::string& b, bool loose) {
-    std::string x = plain(a), y = plain(b);
+    std::string x = plainName(a), y = plainName(b);
     if (x.empty() || y.empty()) return false;
     return x == y || (loose && x.size() >= 3 && y.size() >= 3 && (x.rfind(y, 0) == 0 || y.rfind(x, 0) == 0)); // "bleood" and "bleoodmusic"
 }
@@ -168,13 +180,13 @@ CleanName splitName(const std::string& title, const std::string& uploader) {
         if (up.size() > end.size() && up.compare(up.size() - end.size(), end.size(), end) == 0) up = tidy(up.substr(0, up.size() - end.size()));
     // "03 - Song": a track number is not an artist
     size_t num = t.find_first_not_of("0123456789");
-    if (num != std::string::npos && num > 0 && num <= 2 && t.compare(num, 3, " - ") == 0 && plain(up) != t.substr(0, num)) t = tidy(t.substr(num + 3));
+    if (num != std::string::npos && num > 0 && num <= 2 && t.compare(num, 3, " - ") == 0 && plainName(up) != t.substr(0, num)) t = tidy(t.substr(num + 3));
     auto cut = [&](const std::string& sep, CleanName& c) {
         size_t p = t.find(sep);
         if (p == std::string::npos || p == 0) return false;
         c.artist = tidy(t.substr(0, p));
         c.title = tidy(t.substr(p + sep.size()));
-        return !plain(c.artist).empty() && !plain(c.title).empty();
+        return !plainName(c.artist).empty() && !plainName(c.title).empty();
     };
     CleanName c;
     for (auto& sep : sure)

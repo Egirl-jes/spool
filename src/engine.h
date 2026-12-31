@@ -3,6 +3,7 @@
 #include "library.h"
 #include "player.h"
 #include "settings.h"
+#include "songinfo.h"
 #include "util.h"
 
 #include <condition_variable>
@@ -28,7 +29,7 @@ struct LinkCard {
     std::string key;                // identifies the track in the history
     enum State { Looking, Ready, Failed } state = Looking;
     std::string error, title, uploader;
-    std::string album, genre, year, trackArtist, trackTitle; // tags the site knows about
+    std::string album, genre, year, trackNo, trackArtist, trackTitle; // tags the site knows about
     double duration = 0;
     std::vector<Quality> qualities; // best first
     std::string audioInfo;          // "opus, 130 kbps"
@@ -37,6 +38,8 @@ struct LinkCard {
     std::string thumbFile;
     int maxHeight = -1;             // this link's own choice; -1 = follow the format panel
     TagEdit tags;
+    bool finding = false;           // a tag search is running
+    std::string foundNote;          // what came of it
     double cutFrom = 0, cutTo = 0;  // from the trimmer; cutTo 0 = the end
     std::atomic<bool> cancel{false};
 
@@ -69,6 +72,7 @@ struct MediaInfo {
     int video = -1, audio = -1, cover = -1, shortSide = 0, width = 0, height = 0, sampleRate = 0;
     double fps = 0;
     std::string videoCodec, audioCodec, pixFmt, coverCodec;
+    int coverW = 0, coverH = 0;
     std::map<std::string, std::string> tags; // lower-case names
     std::vector<int> textSubs;
 };
@@ -147,6 +151,8 @@ public:
     void follow(int cardId, const Format& f, bool everything, bool ownFolder);
     void checkFollow(const std::string& uid);
     void removeFollow(const std::string& uid);
+    void findTagsFor(int cardId);   // fills a card's tag editor
+    SongFinder songs;
     void openPreview(int cardId);
     void closePreview();
     void touch() { sessionDirty = true; }       // something worth remembering changed

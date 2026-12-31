@@ -15,7 +15,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Format, name, audioOnly, contain
     subtitles, autoSubtitles, saveSubtitles, subLangs, fileName, extraYtdlp, extraFfmpeg)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, version, format, presets, theme, otherTheme, themes, appTitle, menuPosition, showThumbs,
     compactQueue, spinLogo, formatOnLeft, audioDir, videoDir, parallelJobs, fragments, speedLimit, proxy, ifExists, startNow, skipLookup,
-    watchClipboard, soundWhenDone, cleanTitles, dropArtist, warnOwned, followHours, updateApp, updateTools, winW, winH)
+    watchClipboard, soundWhenDone, cleanTitles, findTags, dropArtist, warnOwned, followHours, updateApp, updateTools, winW, winH)
 
 static Color hex(unsigned v) { return {(v >> 16 & 255) / 255.f, (v >> 8 & 255) / 255.f, (v & 255) / 255.f}; }
 
