@@ -80,6 +80,12 @@ static void names() {
     CHECK(is("Mono Kid - Rooftop | Official Audio", "x", "Mono Kid", "Rooftop"));
     CHECK(is("A-Side", "B", "B", "A-Side") && is("(Official Video)", "B", "B", "(Official Video)") && is("", "", "", ""));
     CHECK(is("夜の歌【Official Video】", "歌手", "歌手", "夜の歌"));
+    CHECK(is("bleood - pperfect", "bleood", "bleood", "pperfect") && is("bleood - pperfect", "someone else", "bleood", "pperfect"));
+    CHECK(is("bleood -pperfect", "x", "bleood", "pperfect") && is("bleood -- pperfect", "x", "bleood", "pperfect") && is("bleood ~ pperfect", "x", "bleood", "pperfect") && is("bleood — pperfect", "x", "bleood", "pperfect"));
+    CHECK(is("bleood: pperfect", "Bleood Music", "bleood", "pperfect") && is("bleood | pperfect", "bleood", "bleood", "pperfect") && is("bleood-pperfect", "bleood", "bleood", "pperfect"));
+    CHECK(is("pperfect - bleood", "bleood", "bleood", "pperfect") && is("bleood - pperfect - slowed", "x", "bleood", "pperfect - slowed"));
+    CHECK(is("Interlude: Dawn", "bleood", "bleood", "Interlude: Dawn") && is("Day/Night", "bleood", "bleood", "Day/Night") && is("03 - pperfect", "bleood", "bleood", "pperfect") && is("03 - bleood - pperfect", "x", "bleood", "pperfect"));
+    CHECK(is("bleood -", "bleood", "bleood", "bleood") && is("pperfect", "bleood", "bleood", "pperfect") && is("311 - Amber", "x", "311", "Amber"));
     CHECK(safeFileName("AC/DC: Live?.") == "AC⧸DC： Live？" && safeFileName("con") == "_con" && safeFileName("..") == "" && safeFileName("a\nb") == "ab");
     CHECK(linkKey("https://youtu.be/AbC?t=5") == "yt:AbC" && linkKey("https://www.youtube.com/watch?list=x&v=AbC&t=1") == "yt:AbC" && linkKey("https://youtube.com/shorts/AbC") == "yt:AbC");
     CHECK(linkKey("https://m.soundcloud.com/A/b/?utm=1") == linkKey("https://soundcloud.com/a/B") && linkKey("https://www.youtube.com/playlist?list=PL1") != linkKey("https://www.youtube.com/playlist?list=PL2"));
@@ -238,6 +244,23 @@ static void media(const std::string& url, const std::string& file) {
             if (ok) good++;
             else { bad++; printf("FAIL tags %s %s cover=%d title=%s artist=%s genre=%s dur=%.1f %s\n", ext.c_str(), j->result.c_str(), m.cover, m.tags["title"].c_str(), m.tags["artist"].c_str(), m.tags["genre"].c_str(), m.duration, j->error.c_str()); for (auto& l : j->log) printf("      %s\n", l.c_str()); }
         }
+    }
+    {   // Artist left out of the name, with three name patterns
+        Settings d = s;
+        d.dropArtist = true;
+        e.updateSettings(d);
+        size_t first = e.jobs.size();
+        const std::pair<const char*, const char*> want[] = {{"%(title)s", "pperfect.mp3"}, {"new/%(title)s", "pperfect.mp3"}, {"%(id)s %(title)s", "artist pperfect.mp3"}};
+        for (auto& [pattern, name] : want) { Format f; f.audioOnly = true; f.fileName = pattern; e.queueUrl(url + "artist.html", "x", f); }
+        for (auto& [pattern, name] : want) {
+            auto j = e.jobs[first++];
+            for (int i = 0; i < 600 && j->state != Job::Done && j->state != Job::Failed; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            MediaInfo m = probeFile(e, j->result);
+            bool ok = S(P(j->result).filename()) == name && m.tags["title"] == "pperfect" && m.tags["artist"] == "bleood" && m.cover >= 0;
+            if (!ok) printf("  %s -> %s title=%s artist=%s\n", pattern, j->result.c_str(), m.tags["title"].c_str(), m.tags["artist"].c_str());
+            CHECK(ok);
+        }
+        e.updateSettings(s);
     }
     {   // The trimmer's sound
         e.addFiles({file});

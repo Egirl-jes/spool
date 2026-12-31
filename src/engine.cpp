@@ -1036,13 +1036,21 @@ void Engine::runJob(std::shared_ptr<Job> j) {
             const std::pair<const char*, const std::string*> want[] = {{"title", &e.title}, {"artist", &e.artist}, {"album", &e.album}, {"genre", &e.genre}, {"date", &e.year}};
             for (auto& [k, v] : want) if ((m.tags.count(k) ? m.tags[k] : "") != *v) change[k] = *v;
             if (!safeFileName(e.fileName).empty()) stem = safeFileName(e.fileName);
-        } else if (s.cleanTitles && f.audioOnly && !j->local) {
+        } else if ((s.cleanTitles || s.dropArtist) && f.audioOnly && !j->local) {
+            std::string raw = m.tags.count("title") ? m.tags["title"] : "", who = m.tags.count("artist") ? m.tags["artist"] : "";
+            if (s.cleanTitles) { raw = stripJunk(raw); stem = stripJunk(stem); }
+            CleanName n = splitName(raw, who);
             if (f.embedTags && m.tags.count("title")) {
-                CleanName c = cleanName(m.tags["title"], m.tags.count("artist") ? m.tags["artist"] : "");
-                if (c.title != m.tags["title"]) change["title"] = c.title;
-                if (!c.artist.empty() && c.artist != m.tags["artist"]) change["artist"] = c.artist;
+                if (n.title != m.tags["title"]) change["title"] = n.title;
+                if (!n.artist.empty() && n.artist != who) change["artist"] = n.artist;
             }
-            stem = stripJunk(stem);
+            if (s.dropArtist) {
+                std::string last = f.fileName.substr(f.fileName.find_last_of('/') + 1), song, whole = safeFileName(raw);
+                size_t at = whole.empty() ? std::string::npos : stem.rfind(whole);
+                if (last == "%(title)s") song = safeFileName(splitName(stem, who).title);
+                else if (at != std::string::npos) { song = stem; song.replace(at, whole.size(), safeFileName(n.title)); } // the user's own name pattern stays
+                if (!song.empty()) stem = song;
+            }
         }
         std::string pic;
         if (e.on && !e.cover.empty()) {

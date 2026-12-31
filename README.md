@@ -22,7 +22,7 @@ If YouTube downloads start failing, press **Settings > Update downloader**. YouT
 
 - **Video:** MP4, MKV, WebM, MOV, AVI. Any quality the video has, up to 8K. Frame rate, HDR, codec, re-encoding on CPU, NVIDIA, AMD or Intel.
 - **Sound:** MP3, M4A, Opus, OGG, FLAC, WAV, or the untouched original. Bitrate, sample rate, bit depth, channels, volume, loudness, fades, speed, pitch.
-- **Tags and cover:** press **Edit** on a track to fix its title, artist, album or cover first. "Artist - Song (Official Video)" is cleaned up by itself.
+- **Tags and cover:** press **Edit** on a track to fix its title, artist, album or cover first. "Artist - Song (Official Video)" is cleaned up by itself, and Settings can leave the artist out of song names.
 - **Trim:** press **Trim** to listen and drag the start and end on the waveform.
 - **History:** Spool remembers what you downloaded, warns you about repeats and picks up unfinished downloads.
 - **Following:** follow a playlist and new tracks download by themselves while Spool is open.

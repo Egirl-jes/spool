@@ -146,20 +146,47 @@ std::string stripJunk(const std::string& in) {
     return s.empty() ? tidy(in) : s;
 }
 
-CleanName cleanName(const std::string& title, const std::string& uploader) {
-    CleanName c;
-    std::string t = stripJunk(title), up = tidy(uploader);
+// Letters and digits only, lower case, so "Mono Kid" and "monokid" compare equal.
+static std::string plain(const std::string& s) {
+    std::string o;
+    for (char c : lower(s)) if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (unsigned char)c >= 128) o += c;
+    return o;
+}
+static bool sameName(const std::string& a, const std::string& b, bool loose) {
+    std::string x = plain(a), y = plain(b);
+    if (x.empty() || y.empty()) return false;
+    return x == y || (loose && x.size() >= 3 && y.size() >= 3 && (x.rfind(y, 0) == 0 || y.rfind(x, 0) == 0)); // "bleood" and "bleoodmusic"
+}
+
+// Works like Web Scrobbler: the first separator found splits artist from song. Separators that are
+// also ordinary punctuation only count when what's before them really is the uploader.
+CleanName splitName(const std::string& title, const std::string& uploader) {
+    static const std::vector<std::string> sure = {" -- ", "--", " ~ ", " - ", " – ", " — ", " // ", " ⧸⧸ ", " -", " –", " —", "- ", "– ", "— "};
+    static const std::vector<std::string> maybe = {":", "：", "|", "｜", "/", "⧸", "~", "-", "–", "—"};
+    std::string t = tidy(title), up = tidy(uploader);
     for (const std::string end : {" - Topic", "VEVO"})
         if (up.size() > end.size() && up.compare(up.size() - end.size(), end.size(), end) == 0) up = tidy(up.substr(0, up.size() - end.size()));
-    size_t best = std::string::npos, len = 0;
-    for (const std::string dash : {" - ", " – ", " — "}) {
-        size_t p = t.find(dash);
-        if (p != std::string::npos && p > 0 && p < best) { best = p; len = dash.size(); }
-    }
-    if (best != std::string::npos) { c.artist = tidy(t.substr(0, best)); c.title = tidy(t.substr(best + len)); }
-    if (c.artist.empty() || c.title.empty()) { c.artist = up; c.title = t; }
-    return c;
+    // "03 - Song": a track number is not an artist
+    size_t num = t.find_first_not_of("0123456789");
+    if (num != std::string::npos && num > 0 && num <= 2 && t.compare(num, 3, " - ") == 0 && plain(up) != t.substr(0, num)) t = tidy(t.substr(num + 3));
+    auto cut = [&](const std::string& sep, CleanName& c) {
+        size_t p = t.find(sep);
+        if (p == std::string::npos || p == 0) return false;
+        c.artist = tidy(t.substr(0, p));
+        c.title = tidy(t.substr(p + sep.size()));
+        return !plain(c.artist).empty() && !plain(c.title).empty();
+    };
+    CleanName c;
+    for (auto& sep : sure)
+        if (cut(sep, c)) {
+            if (sameName(c.title, up, false) && !sameName(c.artist, up, false)) std::swap(c.artist, c.title); // "Song - Artist"
+            return c;
+        }
+    for (auto& sep : maybe) if (cut(sep, c) && sameName(c.artist, up, true)) return c;
+    return {up, t};
 }
+
+CleanName cleanName(const std::string& title, const std::string& uploader) { return splitName(stripJunk(title), uploader); }
 
 std::string safeFileName(std::string s) {
     static const std::pair<char, const char*> swap[] = {{'<', "＜"}, {'>', "＞"}, {':', "："}, {'"', "＂"}, {'/', "⧸"}, {'\\', "⧹"}, {'|', "｜"}, {'?', "？"}, {'*', "＊"}};

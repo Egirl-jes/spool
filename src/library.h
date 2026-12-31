@@ -56,7 +56,8 @@ std::string agoText(long long when);          // "2 hours ago"
 
 struct CleanName { std::string artist, title; };
 std::string stripJunk(const std::string& s);                                    // drops "(Official Video)" and the like
-CleanName cleanName(const std::string& title, const std::string& uploader);     // and splits "Artist - Song"
+CleanName splitName(const std::string& title, const std::string& uploader);     // splits "Artist - Song"
+CleanName cleanName(const std::string& title, const std::string& uploader);     // both
 std::string safeFileName(std::string s);
 
 // The body of a FLAC-style picture block, base64 encoded, which is how Opus and OGG files carry a cover.

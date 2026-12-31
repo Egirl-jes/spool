@@ -1019,6 +1019,11 @@ void Ui::jobRow(Job& j) {
     PopID();
 }
 
+static void dropArtistCheck(Settings& s) {
+    check("Leave the artist out of song names", &s.dropArtist);
+    SetItemTooltip("\"bleood - pperfect\" is saved as \"pperfect\".\nThe artist still goes in the artist tag. Music only.");
+}
+
 void Ui::formatPanel() {
     gLabel = legacy() ? 4.4f : 4.0f;
     Format& f = s.format;
@@ -1163,6 +1168,7 @@ void Ui::formatPanel() {
         }
     }
     if (section("File name")) {
+        if (f.audioOnly) dropArtistCheck(s);
         pills("fn", f.fileName, {{"Title", std::string("%(title)s")}, {"Artist - Title", "%(artist,uploader)s - %(title)s"}, {"Channel folder", "%(uploader)s/%(title)s"}, {"Date, title", "%(upload_date)s %(title)s"}});
         full(); InputText("##tpl", &f.fileName);
         muted("Fields: %(title)s, %(uploader)s, %(height)s, %(id)s. A / makes a folder.");
@@ -1188,6 +1194,10 @@ TagEdit Ui::startingTags(const LinkCard& c) {
         CleanName n = cleanName(raw, who);
         t.title = n.title; t.artist = n.artist;
         t.fileName = stripJunk(t.fileName);
+    }
+    if (s.dropArtist && c.fit(s.format).audioOnly) {
+        t.title = splitName(t.title, who).title;
+        t.fileName = splitName(t.fileName, who).title;
     }
     t.fileName = safeFileName(t.fileName);
     t.album = c.album; t.genre = c.genre; t.year = c.year;
@@ -1231,12 +1241,12 @@ void Ui::tagEditor(LinkCard& c) {
     field("Genre", t.genre);
     row("Year", [&] { SetNextItemWidth(70 * u); ch |= InputText("##year", &t.year); });
     field("File name", t.fileName);
-    if (btn("Clean up")) { CleanName n = cleanName(t.title, t.artist); t.title = n.title; t.artist = n.artist; t.fileName = stripJunk(t.fileName); ch = true; }
+    if (btn("Clean up")) { CleanName n = cleanName(t.title, t.artist); t.title = n.title; t.artist = n.artist; t.fileName = safeFileName(s.dropArtist ? splitName(stripJunk(t.fileName), t.artist).title : stripJunk(t.fileName)); ch = true; }
     SetItemTooltip("Drops things like (Official Video) and splits \"Artist - Song\"");
     sameLineFor("Swap artist and title");
     if (btn("Swap artist and title")) { std::swap(t.title, t.artist); ch = true; }
     sameLineFor("Name file from tags");
-    if (btn("Name file from tags")) { t.fileName = safeFileName(t.artist.empty() ? t.title : t.artist + " - " + t.title); ch = true; }
+    if (btn("Name file from tags")) { t.fileName = safeFileName(t.artist.empty() || s.dropArtist ? t.title : t.artist + " - " + t.title); ch = true; }
     sameLineFor("Undo all");
     if (btn("Undo all")) { t = startingTags(c); e.touch(); ch = false; }
     std::string ext = c.fit(s.format).ext();
@@ -1748,6 +1758,7 @@ void Ui::settingsPage() {
     check("Play a sound when everything is done", &s.soundWhenDone);
     check("Clean up music titles", &s.cleanTitles);
     SetItemTooltip("Drops things like (Official Video) and splits \"Artist - Song\" into artist and title");
+    dropArtistCheck(s);
     check("Tell me about tracks I already have", &s.warnOwned);
     endBox();
     beginBox("Updates");
